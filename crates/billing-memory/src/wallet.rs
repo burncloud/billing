@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::{Direction, Entry, HoldId, KeyCap, LedgerAccount};
+use billing::model::{Direction, Entry, HoldId, KeyCap, LedgerAccount, PricingBasis};
 use billing::ports::{Funding, Wallet};
 use billing_domain::{
-    check_funding_currency, credit_entries, post_credit, post_hold, post_release, post_settle,
-    AccountFunds, CreditId, CreditPosting, CreditRequest, Credited, CurrencyFunds, ExistingHold,
-    FundingError, FundingRow, HoldRequest, OpenHold, Opened, PendingHold, ReleaseRequest,
-    SettleRequest, SpendSoFar, StorageFault, WalletSnapshot,
+    check_funding_currency, credit_entries, post_credit, post_hold, post_release,
+    post_settle_priced, AccountFunds, CreditId, CreditPosting, CreditRequest, Credited,
+    CurrencyFunds, ExistingHold, FundingError, FundingRow, HoldRequest, OpenHold, Opened,
+    PendingHold, ReleaseRequest, SettleRequest, SpendSoFar, StorageFault, WalletSnapshot,
 };
 use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
 use kernel::ports::Clock;
@@ -320,6 +320,7 @@ impl<C: Clock + Sync> MemoryWallet<C> {
         request: &RequestId,
         hold: &HoldId,
         amount: Money,
+        basis: &PricingBasis,
     ) -> Result<(), WalletError<StorageFault>> {
         let mut state = self.lock();
         let hold_key = (account.clone(), request.clone());
@@ -335,14 +336,17 @@ impl<C: Clock + Sync> MemoryWallet<C> {
             return Err(WalletError::Storage(StorageFault::MissingBalance));
         };
         let now = self.clock.now();
-        let posted = post_settle(&SettleRequest {
-            account,
-            request,
-            amount,
-            at: now,
-            balance,
-            existing,
-        })?;
+        let posted = post_settle_priced(
+            &SettleRequest {
+                account,
+                request,
+                amount,
+                at: now,
+                balance,
+                existing,
+            },
+            basis,
+        )?;
         state.balances.insert(balance_key, posted.balance);
         if let Some(slot) = state.holds.get_mut(&(account.clone(), request.clone())) {
             *slot = ExistingHold::Settled;
@@ -499,8 +503,11 @@ impl<C: Clock + Sync> Wallet for MemoryWallet<C> {
         request: &RequestId,
         hold: &HoldId,
         amount: Money,
+        basis: &PricingBasis,
     ) -> impl Future<Output = Result<(), WalletError<Self::Error>>> + Send {
-        std::future::ready(Self::settle_sync(self, account, request, hold, amount))
+        std::future::ready(Self::settle_sync(
+            self, account, request, hold, amount, basis,
+        ))
     }
 
     fn release(

@@ -1,9 +1,11 @@
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::{Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, PendingHold};
+use billing::model::{
+    Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, PendingHold, PricingBasis,
+};
 use billing::ports::Wallet;
 use billing_domain::{
-    post_hold, post_release, post_settle, ExistingHold, HoldRequest, OpenHold, ReleaseRequest,
-    SettleRequest, SpendSoFar, StorageFault, WalletSnapshot,
+    post_hold, post_release, post_settle_priced, ExistingHold, HoldRequest, OpenHold,
+    ReleaseRequest, SettleRequest, SpendSoFar, StorageFault, WalletSnapshot,
 };
 use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
 use kernel::ports::Clock;
@@ -14,6 +16,7 @@ use sqlx::SqlSafeStr;
 use crate::PostgresError;
 
 mod accounts;
+mod basis;
 
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 
@@ -90,6 +93,13 @@ fn migrations() -> Vec<Migration> {
             include_str!("../migrations/0007_cached_input_may_be_zero.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            8,
+            "settlement_basis".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0008_settlement_basis.sql").into_sql_str(),
+            false,
+        ),
     ]
 }
 
@@ -153,9 +163,19 @@ impl<C: Clock + Sync> Wallet for PostgresWallet<C> {
         request: &RequestId,
         hold: &HoldId,
         amount: Money,
+        basis: &PricingBasis,
     ) -> Result<(), WalletError<Self::Error>> {
         let mut tx = self.pool.begin().await.map_err(storage)?;
-        let result = settle_in(&mut tx, self.clock.now(), account, request, hold, amount).await;
+        let result = settle_in(
+            &mut tx,
+            self.clock.now(),
+            account,
+            request,
+            hold,
+            amount,
+            basis,
+        )
+        .await;
         finish(tx, result).await
     }
 
@@ -277,6 +297,7 @@ async fn settle_in(
     request: &RequestId,
     hold: &HoldId,
     amount: Money,
+    basis: &PricingBasis,
 ) -> Result<(), WalletError<PostgresError>> {
     let Some(key) = peek_key(tx, account, request).await? else {
         return Err(rejected(BillingRejection::HoldNotFound));
@@ -289,14 +310,17 @@ async fn settle_in(
     let Some(balance) = lock_balance(tx, account, currency).await? else {
         return Err(WalletError::Storage(PostgresError::MissingBalance));
     };
-    let posted = from_domain(post_settle(&SettleRequest {
-        account,
-        request,
-        amount,
-        at: now,
-        balance,
-        existing: Some(existing),
-    }))?;
+    let posted = from_domain(post_settle_priced(
+        &SettleRequest {
+            account,
+            request,
+            amount,
+            at: now,
+            balance,
+            existing: Some(existing),
+        },
+        basis,
+    ))?;
     write_balance(tx, account, posted.balance).await?;
     set_hold_state(tx, account, request, "settled").await?;
     insert_entries(tx, &posted.entries)
@@ -558,7 +582,17 @@ pub(super) async fn insert_entries(
     tx: &mut Tx<'_>,
     entries: &[Entry],
 ) -> Result<(), PostgresError> {
+    let mut saved: Option<(&PricingBasis, i64)> = None;
     for entry in entries {
+        let basis_id = match (&entry.basis, saved) {
+            (None, _) => None,
+            (Some(basis), Some((last, id))) if last == basis => Some(id),
+            (Some(basis), _) => {
+                let id = basis::insert_basis(tx, basis).await?;
+                saved = Some((basis, id));
+                Some(id)
+            }
+        };
         let (kind, account_id) = match &entry.account {
             LedgerAccount::Available(id) => ("available", Some(id.0.as_str())),
             LedgerAccount::Held(id) => ("held", Some(id.0.as_str())),
@@ -574,7 +608,7 @@ pub(super) async fn insert_entries(
             Direction::Credit => "credit",
         };
         sqlx::query(
-            "INSERT INTO entries (reference, reference_kind, account_kind, account_id, entry_key, direction, currency, amount, at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO entries (reference, reference_kind, account_kind, account_id, entry_key, direction, currency, amount, at, basis_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(reference)
         .bind(reference_kind)
@@ -585,6 +619,7 @@ pub(super) async fn insert_entries(
         .bind(currency_code(entry.amount.currency))
         .bind(i64::try_from(entry.amount.minor_units).map_err(|_| PostgresError::AmountOutOfRange)?)
         .bind(i64::try_from(entry.at.0).map_err(|_| PostgresError::ClockOutOfRange)?)
+        .bind(basis_id)
         .execute(&mut **tx)
         .await
         .map_err(database)?;
@@ -655,6 +690,7 @@ fn entry_from_row(row: &sqlx::postgres::PgRow) -> Result<Entry, WalletError<Post
         direction,
         amount: money(currency, minor_from_row(row, "amount")?),
         at: UnixMillis(at),
+        basis: basis::basis_from_row(row).map_err(WalletError::Storage)?,
     })
 }
 
@@ -752,7 +788,7 @@ mod tests {
     use billing_domain::{
         credit_entries, CreditId, Credited, FundingError, Opened, PendingHold, StorageFault,
     };
-    use billing_memory::{run_wallet_contract, DriveWallet, WalletContract};
+    use billing_memory::{run_wallet_contract, sample_basis, DriveWallet, WalletContract};
     use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
     use kernel::ports::Clock;
     use sqlx::Row;
@@ -800,12 +836,14 @@ mod tests {
         }
 
         async fn entries(&self) -> Result<Vec<billing::model::Entry>, WalletError<PostgresError>> {
-            let rows = sqlx::query(
-                "SELECT reference, reference_kind, account_kind, account_id, entry_key, direction, currency, amount, at FROM entries ORDER BY id",
-            )
-            .fetch_all(&self.pool)
-            .await
-            .map_err(storage)?;
+            let sql = format!(
+                "SELECT e.reference, e.reference_kind, e.account_kind, e.account_id, e.entry_key, e.direction, e.currency, e.amount, e.at, e.basis_id, {} FROM entries AS e LEFT JOIN settlement_bases AS b ON b.id = e.basis_id ORDER BY e.id",
+                super::basis::SELECT_COLUMNS
+            );
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(storage)?;
             let mut entries = Vec::new();
             for row in rows {
                 entries.push(entry_from_row(&row)?);
@@ -970,9 +1008,10 @@ mod tests {
             request: &kernel::model::RequestId,
             hold: &HoldId,
             amount: Money,
+            basis: &billing::model::PricingBasis,
         ) -> impl Future<Output = Result<(), WalletError<Self::Error>>> + Send {
             std::future::ready(adapt(
-                self.call(self.wallet.settle(account, request, hold, amount)),
+                self.call(self.wallet.settle(account, request, hold, amount, basis)),
             ))
         }
 
@@ -1273,6 +1312,48 @@ mod tests {
     }
 
     #[test]
+    fn insert_entries_links_each_entry_to_its_own_basis() {
+        use billing::model::{Direction, Entry, EntryRef, LedgerAccount};
+        let url = database_url();
+        let drive = TokioDrive::start();
+        let store = drive_open(&url, drive.runtime.handle());
+        let first = sample_basis();
+        let mut second = sample_basis();
+        second.price = billing::model::SellingPriceVersionId(String::from("sp-2"));
+        let entry = |basis: Option<&billing::model::PricingBasis>| Entry {
+            reference: EntryRef::Request(RequestId(String::from("r"))),
+            account: LedgerAccount::Revenue,
+            key: None,
+            direction: Direction::Credit,
+            amount: Money {
+                currency: Currency::Usd,
+                minor_units: 1,
+            },
+            at: UnixMillis(3),
+            basis: basis.cloned(),
+        };
+        let entries = [
+            entry(Some(&first)),
+            entry(Some(&first)),
+            entry(None),
+            entry(Some(&second)),
+        ];
+        let rows = store.call(async {
+            let mut tx = store.wallet.pool.begin().await.expect("begin");
+            super::insert_entries(&mut tx, &entries)
+                .await
+                .expect("insert");
+            tx.commit().await.expect("commit");
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM settlement_bases")
+                .fetch_one(&store.wallet.pool)
+                .await
+                .expect("count")
+        });
+        assert_eq!(rows, 2);
+        assert_eq!(store.entries(), entries);
+    }
+
+    #[test]
     fn spent_counts_settled_and_open_inside_one_transaction() {
         let url = database_url();
         let drive = TokioDrive::start();
@@ -1295,9 +1376,23 @@ mod tests {
             .call(
                 store
                     .wallet
-                    .settle(&account, &settled, &settled_id, usd(60))
+                    .settle(&account, &settled, &settled_id, usd(60), &sample_basis())
             )
             .is_ok());
+        let linked = store.call(async {
+            let bases: i64 = sqlx::query_scalar("SELECT count(*) FROM settlement_bases")
+                .fetch_one(&store.wallet.pool)
+                .await
+                .expect("bases");
+            let linked: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM entries WHERE basis_id IS NOT NULL AND reference = 'spent-settled'",
+            )
+            .fetch_one(&store.wallet.pool)
+            .await
+            .expect("linked");
+            (bases, linked)
+        });
+        assert_eq!(linked, (1, 2));
         assert!(store
             .call(store.wallet.hold(&account, &open, &key, None, usd(40)))
             .is_ok());

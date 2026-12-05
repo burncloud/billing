@@ -190,6 +190,7 @@ mod tests {
             direction,
             amount: usd(40),
             at: UnixMillis(7),
+            basis: None,
         };
         assert_eq!(
             applied.entries,

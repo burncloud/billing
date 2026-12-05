@@ -8,9 +8,9 @@ publish.workspace = true
 description = "BurnCloud 计费的内存钱包。"
 
 [dependencies]
-billing = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
+billing = { git = "https://github.com/burncloud/next", rev = "7161c0898596da1ed42aae62af65b3575393652a", version = "=0.8.0" }
 billing-domain = { path = "../billing-domain", version = "=0.5.0" }
-kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
+kernel = { git = "https://github.com/burncloud/next", rev = "7161c0898596da1ed42aae62af65b3575393652a", version = "=0.8.0" }
 
 [lints]
 workspace = true

@@ -1,0 +1,109 @@
+use billing::model::PricingBasis;
+use kernel::model::{CustomerType, Money};
+
+use super::{currency_code, database, Tx};
+use crate::PostgresError;
+
+#[cfg(test)]
+const COLUMNS: [&str; 6] = [
+    "cost_input",
+    "cost_cached_input",
+    "cost_output",
+    "selling_input",
+    "selling_cached_input",
+    "selling_output",
+];
+
+pub(super) async fn insert_basis(
+    tx: &mut Tx<'_>,
+    basis: &PricingBasis,
+) -> Result<i64, PostgresError> {
+    let mut query = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO settlement_bases (channel, model, price_version, customer, at, cost_input_currency, cost_input, cost_cached_input_currency, cost_cached_input, cost_output_currency, cost_output, selling_input_currency, selling_input, selling_cached_input_currency, selling_cached_input, selling_output_currency, selling_output) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id",
+    )
+        .bind(basis.channel.0.as_str())
+        .bind(basis.model.0.as_str())
+        .bind(basis.price.0.as_str())
+        .bind(customer_code(basis.customer))
+        .bind(i64::try_from(basis.at.0).map_err(|_| PostgresError::ClockOutOfRange)?);
+    for price in prices(basis) {
+        query = query
+            .bind(currency_code(price.currency))
+            .bind(i64::try_from(price.minor_units).map_err(|_| PostgresError::AmountOutOfRange)?);
+    }
+    query.fetch_one(&mut **tx).await.map_err(database)
+}
+
+const fn prices(basis: &PricingBasis) -> [Money; 6] {
+    [
+        basis.cost.input,
+        basis.cost.cached_input,
+        basis.cost.output,
+        basis.selling.input,
+        basis.selling.cached_input,
+        basis.selling.output,
+    ]
+}
+
+const fn customer_code(customer: CustomerType) -> &'static str {
+    match customer {
+        CustomerType::Cheapest => "cheapest",
+        CustomerType::Stable => "stable",
+        CustomerType::Quality => "quality",
+    }
+}
+
+#[cfg(test)]
+pub(super) const SELECT_COLUMNS: &str = "b.channel AS basis_channel, b.model AS basis_model, b.price_version AS basis_price_version, b.customer AS basis_customer, b.at AS basis_at, b.cost_input_currency, b.cost_input, b.cost_cached_input_currency, b.cost_cached_input, b.cost_output_currency, b.cost_output, b.selling_input_currency, b.selling_input, b.selling_cached_input_currency, b.selling_cached_input, b.selling_output_currency, b.selling_output";
+
+#[cfg(test)]
+pub(super) fn basis_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<Option<PricingBasis>, PostgresError> {
+    use billing::model::{SellingPriceVersionId, TokenPrices};
+    use kernel::model::{ChannelId, ModelId, UnixMillis};
+    use sqlx::Row;
+
+    let id: Option<i64> = row.try_get("basis_id").map_err(database)?;
+    if id.is_none() {
+        return Ok(None);
+    }
+    let text = |name: &str| row.try_get::<String, _>(name).map_err(database);
+    let mut read = COLUMNS.iter().map(|name| {
+        let currency = super::parse_currency(&text(&format!("{name}_currency"))?)?;
+        let minor_units: i64 = row.try_get(*name).map_err(database)?;
+        let minor_units =
+            u64::try_from(minor_units).map_err(|_| PostgresError::AmountOutOfRange)?;
+        Ok::<_, PostgresError>(Money {
+            currency,
+            minor_units,
+        })
+    });
+    let mut next = || read.next().unwrap_or(Err(PostgresError::UnknownEntry));
+    let cost = TokenPrices {
+        input: next()?,
+        cached_input: next()?,
+        output: next()?,
+    };
+    let selling = TokenPrices {
+        input: next()?,
+        cached_input: next()?,
+        output: next()?,
+    };
+    let customer = match text("basis_customer")?.as_str() {
+        "cheapest" => CustomerType::Cheapest,
+        "stable" => CustomerType::Stable,
+        "quality" => CustomerType::Quality,
+        _ => return Err(PostgresError::UnknownEntry),
+    };
+    let at: i64 = row.try_get("basis_at").map_err(database)?;
+    Ok(Some(PricingBasis {
+        channel: ChannelId(text("basis_channel")?),
+        model: ModelId(text("basis_model")?),
+        price: SellingPriceVersionId(text("basis_price_version")?),
+        cost,
+        selling,
+        customer,
+        at: UnixMillis(u64::try_from(at).map_err(|_| PostgresError::ClockOutOfRange)?),
+    }))
+}

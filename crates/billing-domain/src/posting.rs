@@ -1,5 +1,5 @@
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::{Direction, Entry, EntryRef, KeyCap, LedgerAccount};
+use billing::model::{Direction, Entry, EntryRef, KeyCap, LedgerAccount, PricingBasis};
 use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +120,7 @@ pub fn post_hold(request: &HoldRequest<'_>) -> Result<Posted, WalletError<Storag
     })
 }
 
-/// 调用方先把实际金额封顶到冻结额。超额不改小。
+/// 调用方先把实际金额封顶到冻结额。超额不改小。写出的分录不带计价依据（`basis` 为 `None`）；钱包结算用 [`post_settle_priced`]。
 ///
 /// # Errors
 ///
@@ -177,6 +177,22 @@ pub fn post_settle(request: &SettleRequest<'_>) -> Result<Posted, WalletError<St
         entries,
         balance: snapshot(currency, available, held),
     })
+}
+
+/// 与 [`post_settle`] 判定相同，写出的每一条分录的 `basis` 都是 `Some(basis)`，与传入值相同。`Wallet::settle` 的实现用它。
+///
+/// # Errors
+///
+/// 同 [`post_settle`]。
+pub fn post_settle_priced(
+    request: &SettleRequest<'_>,
+    basis: &PricingBasis,
+) -> Result<Posted, WalletError<StorageFault>> {
+    let mut posted = post_settle(request)?;
+    for entry in &mut posted.entries {
+        entry.basis = Some(basis.clone());
+    }
+    Ok(posted)
 }
 
 /// # Errors
@@ -281,6 +297,7 @@ pub(crate) fn push_pair(
         direction: Direction::Debit,
         amount,
         at,
+        basis: None,
     });
     entries.push(Entry {
         reference: reference.clone(),
@@ -289,6 +306,7 @@ pub(crate) fn push_pair(
         direction: Direction::Credit,
         amount,
         at,
+        basis: None,
     });
 }
 
@@ -311,10 +329,35 @@ fn rejected(reason: BillingRejection) -> WalletError<StorageFault> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_basis() -> PricingBasis {
+    use billing::model::{SellingPriceVersionId, TokenPrices};
+    use kernel::model::{ChannelId, CustomerType, ModelId};
+    let price = |minor_units| money(Currency::Usd, minor_units);
+    PricingBasis {
+        channel: ChannelId(String::from("ch-a")),
+        model: ModelId(String::from("gpt-4o-mini")),
+        price: SellingPriceVersionId(String::from("sp-1")),
+        cost: TokenPrices {
+            input: price(100),
+            cached_input: price(20),
+            output: price(400),
+        },
+        selling: TokenPrices {
+            input: price(105),
+            cached_input: price(21),
+            output: price(420),
+        },
+        customer: CustomerType::Cheapest,
+        at: UnixMillis(1),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
-        post_hold, post_release, post_settle, ExistingHold, HoldRequest, OpenHold, ReleaseRequest,
-        SettleRequest, SpendSoFar, StorageFault, WalletSnapshot,
+        post_hold, post_release, post_settle, post_settle_priced, test_basis, ExistingHold,
+        HoldRequest, OpenHold, ReleaseRequest, SettleRequest, SpendSoFar, StorageFault,
+        WalletSnapshot,
     };
 
     fn must<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
@@ -604,6 +647,41 @@ mod tests {
             ),
             (LedgerAccount::Held(_), LedgerAccount::Available(_), 15)
         ));
+        assert_eq!(settled.entries.len(), 4);
+        assert!(settled.entries.iter().all(|entry| entry.basis.is_none()));
+        let priced = must(post_settle_priced(
+            &SettleRequest {
+                account: &account,
+                request: &request,
+                amount: money(25),
+                at: UnixMillis(11),
+                balance: snapshot(60, 40),
+                existing: Some(ExistingHold::Open(open.clone())),
+            },
+            &test_basis(),
+        ));
+        let mut unpriced = priced.clone();
+        for entry in &mut unpriced.entries {
+            assert_eq!(entry.basis.take(), Some(test_basis()));
+        }
+        assert_eq!(unpriced, settled);
+        let rejected = post_settle_priced(
+            &SettleRequest {
+                account: &account,
+                request: &request,
+                amount: money(41),
+                at: UnixMillis(11),
+                balance: snapshot(60, 40),
+                existing: Some(ExistingHold::Open(open.clone())),
+            },
+            &test_basis(),
+        );
+        assert!(matches!(
+            rejected,
+            Err(WalletError::Rejected(
+                BillingRejection::SettlementExceedsHold
+            ))
+        ));
         let released = post_release(&ReleaseRequest {
             account: &account,
             request: &request,
@@ -618,6 +696,7 @@ mod tests {
             (&released.entries[0].direction, &released.entries[1].account),
             (Direction::Debit, LedgerAccount::Available(_))
         ));
+        assert!(released.entries.iter().all(|entry| entry.basis.is_none()));
     }
 
     #[test]
