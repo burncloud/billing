@@ -8,4 +8,4 @@ mod wallet;
 
 pub use error::PostgresError;
 pub use prices::PostgresPrices;
-pub use wallet::PostgresWallet;
+pub use wallet::{AccountBalances, LedgerCursor, LedgerLine, LedgerPage, PageSize, PostgresWallet};
