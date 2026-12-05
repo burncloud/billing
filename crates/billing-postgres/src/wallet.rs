@@ -83,6 +83,13 @@ fn migrations() -> Vec<Migration> {
             include_str!("../migrations/0006_hold_token.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            7,
+            "cached_input_may_be_zero".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0007_cached_input_may_be_zero.sql").into_sql_str(),
+            false,
+        ),
     ]
 }
 

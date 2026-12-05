@@ -33,6 +33,8 @@ pub enum PricingError {
 }
 
 /// 一个模型的单价。金额是三项用量乘单价之和除以 `TOKENS_PER_PRICE_UNIT`，整笔只向上取整一次。
+///
+/// 官网没有缓存价的模型用 `cached_input` 为 0 表示「没有缓存价」，缓存命中的输入 token 按普通输入价计费（T-0068）；构造后 `cached_input` 已经取输入价，计价不再区分。`input` 与 `output` 为 0 仍一律拒绝。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ModelPrice {
     currency: Currency,
@@ -44,7 +46,7 @@ pub struct ModelPrice {
 impl ModelPrice {
     /// # Errors
     ///
-    /// `currency` 不是 `Currency::Usd` 时返回 `PriceRejection::UnsupportedCurrency`。任一单价为 0 时返回 `PriceRejection::ZeroRate`。`cached_input` 大于 `input` 时返回 `PriceRejection::CachedInputAboveInput`。
+    /// `currency` 不是 `Currency::Usd` 时返回 `PriceRejection::UnsupportedCurrency`。`input` 或 `output` 为 0 时返回 `PriceRejection::ZeroRate`。`cached_input` 为 0 表示没有缓存价，按 `input` 计费，不拒绝。`cached_input` 大于 `input` 时返回 `PriceRejection::CachedInputAboveInput`。
     pub fn new(
         currency: Currency,
         input: NanosPerMillionTokens,
@@ -54,9 +56,14 @@ impl ModelPrice {
         if currency != Currency::Usd {
             return Err(PriceRejection::UnsupportedCurrency);
         }
-        if input.0 == 0 || cached_input.0 == 0 || output.0 == 0 {
+        if input.0 == 0 || output.0 == 0 {
             return Err(PriceRejection::ZeroRate);
         }
+        let cached_input = if cached_input.0 == 0 {
+            input
+        } else {
+            cached_input
+        };
         if cached_input > input {
             return Err(PriceRejection::CachedInputAboveInput);
         }
@@ -200,10 +207,28 @@ mod tests {
     }
 
     #[test]
-    fn zero_rates_are_rejected() {
+    fn zero_input_or_output_rate_is_rejected() {
         assert_eq!(price_of(0, 1, 1), Err(PriceRejection::ZeroRate));
-        assert_eq!(price_of(1, 0, 1), Err(PriceRejection::ZeroRate));
+        assert_eq!(price_of(0, 0, 1), Err(PriceRejection::ZeroRate));
         assert_eq!(price_of(1, 1, 0), Err(PriceRejection::ZeroRate));
+        assert_eq!(price_of(1, 0, 0), Err(PriceRejection::ZeroRate));
+    }
+
+    #[test]
+    fn missing_cached_rate_is_billed_at_the_input_rate() {
+        let without = price_of(150_000_000, 0, 600_000_000);
+        let with = price_of(150_000_000, 150_000_000, 600_000_000);
+        assert!(without.is_ok());
+        assert_eq!(without, with);
+        assert_eq!(
+            without.map(|p| p.price(&usage(40, 60, 0))),
+            Ok(Ok(usd(15_000)))
+        );
+        let discounted = gpt_4o_mini();
+        assert_eq!(
+            discounted.map(|p| p.price(&usage(40, 60, 0))),
+            Ok(Ok(usd(10_500)))
+        );
     }
 
     #[test]
