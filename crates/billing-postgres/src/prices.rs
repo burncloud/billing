@@ -200,7 +200,7 @@ mod tests {
         let store = Store::open();
         for values in [
             "('zero-input', 'usd', 0, 1, 1, 0)",
-            "('zero-cached', 'usd', 1, 0, 1, 0)",
+            "('negative-cached', 'usd', 1, -1, 1, 0)",
             "('zero-output', 'usd', 1, 1, 0, 0)",
             "('negative', 'usd', -1, 1, 1, 0)",
             "('cached-above', 'usd', 1, 2, 1, 0)",
@@ -213,6 +213,20 @@ mod tests {
         }
         assert!(store.insert("('ok', 'usd', 1, 1, 1, 0)").is_ok());
         assert!(store.insert("('ok', 'usd', 2, 1, 2, 0)").is_err());
+    }
+
+    #[test]
+    fn missing_cached_price_is_stored_and_billed_at_the_input_price() {
+        let store = Store::open();
+        assert!(store
+            .insert("('no-cache', 'usd', 150000000, 0, 600000000, 0), ('with-cache', 'usd', 150000000, 75000000, 600000000, 0)")
+            .is_ok());
+        let book = match store.load() {
+            Ok(book) => book,
+            Err(error) => panic!("{error}"),
+        };
+        assert_eq!(book.price(&usage("no-cache", 40, 60, 0)), Ok(usd(15_000)));
+        assert_eq!(book.price(&usage("with-cache", 40, 60, 0)), Ok(usd(10_500)));
     }
 
     #[test]

@@ -264,6 +264,13 @@ mod tests {
         sqlx::query(sql).execute(pool).await.map(|_| ())
     }
 
+    async fn execute_owned(pool: &sqlx::PgPool, sql: String) -> Result<(), sqlx::Error> {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .map(|_| ())
+    }
+
     #[test]
     fn migration_backfills_created_at_from_the_first_held_entry() {
         let runtime = runtime();
@@ -364,6 +371,30 @@ mod tests {
             assert!(!tokens[0].is_empty() && !tokens[1].is_empty());
             let blank = "INSERT INTO holds (account, request, hold_key, currency, amount, state, created_at, hold_token) VALUES ('a', 'new', 'k', 'usd', 1, 'open', 0, '')";
             assert!(execute(&pool, blank).await.is_err());
+        });
+    }
+
+    #[test]
+    fn migration_lets_model_prices_omit_the_cached_price() {
+        let runtime = runtime();
+        block(&runtime, async {
+            let pool = schema_pool(&database_url()).await;
+            let old: Vec<_> = migrations().into_iter().take(6).collect();
+            ok(run_migrations(&pool, old).await);
+            let insert = |model: &'static str, cached: i64| {
+                format!("INSERT INTO model_prices (model, currency, input_nanos_per_mtok, cached_input_nanos_per_mtok, output_nanos_per_mtok, updated_at) VALUES ('{model}', 'usd', 5, {cached}, 5, 0)")
+            };
+            let zero = |model: &'static str| insert(model, 0);
+            assert!(execute_owned(&pool, zero("before")).await.is_err());
+            ok(execute_owned(&pool, insert("kept", 2)).await);
+            ok(run_migrations(&pool, migrations()).await);
+            ok(execute_owned(&pool, zero("after")).await);
+            assert!(execute_owned(&pool, insert("negative", -1)).await.is_err());
+            assert!(execute_owned(&pool, insert("above", 6)).await.is_err());
+            let rows = ok(sqlx::query("SELECT model FROM model_prices ORDER BY model")
+                .fetch_all(&pool)
+                .await);
+            assert_eq!(rows.len(), 2);
         });
     }
 
