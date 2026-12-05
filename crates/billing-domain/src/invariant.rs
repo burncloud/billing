@@ -333,6 +333,7 @@ mod tests {
                 direction: Direction::Debit,
                 amount,
                 at: UnixMillis(0),
+                basis: None,
             },
             Entry {
                 reference,
@@ -341,6 +342,7 @@ mod tests {
                 direction: Direction::Credit,
                 amount,
                 at: UnixMillis(0),
+                basis: None,
             },
         ]
     }
@@ -676,6 +678,7 @@ mod tests {
             direction: Direction::Credit,
             amount: money(Currency::Usd, 3),
             at: UnixMillis(1),
+            basis: None,
         }];
         stray.push(Entry {
             reference: EntryRef::Credit(CreditId(String::from("x"))),
@@ -684,6 +687,7 @@ mod tests {
             direction: Direction::Debit,
             amount: money(Currency::Usd, 3),
             at: UnixMillis(1),
+            basis: None,
         });
         assert_eq!(
             check_ledger(&stray, &[funds(Currency::Usd, 0, 3, 0)], &[]),
@@ -707,6 +711,7 @@ mod tests {
             direction,
             amount,
             at: UnixMillis(1),
+            basis: None,
         }
     }
 

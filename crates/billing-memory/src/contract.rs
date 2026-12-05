@@ -4,13 +4,18 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::{Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount};
+use billing::model::{
+    Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, PricingBasis, SellingPriceVersionId,
+    TokenPrices,
+};
 use billing::ports::Wallet;
 use billing_domain::{
     check_ledger, deposits_in, request_held_flat, AccountFunds, CurrencyFunds, InvariantViolation,
     StorageFault,
 };
-use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::model::{
+    AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
+};
 
 /// 内存和以后的 Postgres 共用的钱包端口，外加测试钩子。
 pub trait WalletContract: Wallet<Error = StorageFault> + Sync {
@@ -143,8 +148,33 @@ fn hold_settle_and_release_keep_the_books<S: WalletContract, D: DriveWallet>(sto
             credits: 40,
         })
     );
-    must(drive.run(Wallet::settle(store, &account, &held, &held_id, usd(25))));
+    must(drive.run(Wallet::settle(
+        store,
+        &account,
+        &held,
+        &held_id,
+        usd(25),
+        &sample_basis(),
+    )));
     assert_eq!(available(store, drive, &account), 75);
+    let request = EntryRef::Request(held.clone());
+    let bases: Vec<_> = store
+        .entries()
+        .into_iter()
+        .filter(|entry| entry.reference == request)
+        .map(|entry| entry.basis)
+        .collect();
+    assert_eq!(
+        bases,
+        [
+            None,
+            None,
+            Some(sample_basis()),
+            Some(sample_basis()),
+            Some(sample_basis()),
+            Some(sample_basis())
+        ]
+    );
     assert!(request_held_flat(&store.entries(), &account, &held).is_ok());
     let released_id = must(drive.run(Wallet::hold(
         store,
@@ -155,6 +185,15 @@ fn hold_settle_and_release_keep_the_books<S: WalletContract, D: DriveWallet>(sto
         usd(10),
     )));
     must(drive.run(Wallet::release(store, &account, &released, &released_id)));
+    let request = EntryRef::Request(released.clone());
+    assert!(store
+        .entries()
+        .iter()
+        .all(|entry| entry.reference != request || entry.basis.is_none()));
+    assert!(store
+        .entries()
+        .iter()
+        .all(|entry| matches!(entry.reference, EntryRef::Request(_)) || entry.basis.is_none()));
     assert_eq!(available(store, drive, &account), 75);
     assert!(request_held_flat(&store.entries(), &account, &released).is_ok());
     let funds = must(store.funds(Currency::Usd));
@@ -185,6 +224,7 @@ fn repeated_terminal_calls_do_not_move_money<S: WalletContract, D: DriveWallet>(
         &request,
         &request_id,
         usd(20),
+        &sample_basis(),
     )));
     let settled = drive.run(Wallet::settle(
         store,
@@ -192,6 +232,7 @@ fn repeated_terminal_calls_do_not_move_money<S: WalletContract, D: DriveWallet>(
         &request,
         &request_id,
         usd(20),
+        &sample_basis(),
     ));
     assert!(matches!(
         settled,
@@ -213,7 +254,14 @@ fn repeated_terminal_calls_do_not_move_money<S: WalletContract, D: DriveWallet>(
         twice,
         Err(WalletError::Rejected(BillingRejection::AlreadyReleased))
     ));
-    let settle_after = drive.run(Wallet::settle(store, &account, &other, &other_id, usd(5)));
+    let settle_after = drive.run(Wallet::settle(
+        store,
+        &account,
+        &other,
+        &other_id,
+        usd(5),
+        &sample_basis(),
+    ));
     assert!(matches!(
         settle_after,
         Err(WalletError::Rejected(BillingRejection::AlreadyReleased))
@@ -270,6 +318,7 @@ fn settled_spend_respects_since<S: WalletContract, D: DriveWallet>(store: &S, dr
         &settled,
         &settled_id,
         usd(60),
+        &sample_basis(),
     )));
     let inside = must(drive.run(Wallet::spent(store, &key, Currency::Usd, UnixMillis(5))));
     let outside = must(drive.run(Wallet::spent(store, &key, Currency::Usd, UnixMillis(20))));
@@ -346,6 +395,7 @@ fn currencies_do_not_share_revenue<S: WalletContract, D: DriveWallet>(store: &S,
         &request,
         &request_id,
         usd(30),
+        &sample_basis(),
     )));
     let usd_funds = must(store.funds(Currency::Usd));
     let cny_funds = must(store.funds(Currency::Cny));
@@ -438,7 +488,14 @@ fn concurrent_holds_cannot_share_one_request<S: WalletContract, D: DriveWallet +
         Err(WalletError::Rejected(BillingRejection::HoldMismatch))
     ));
     assert_eq!(available(store, drive, &account), 70);
-    must(drive.run(Wallet::settle(store, &account, &request, &token, usd(30))));
+    must(drive.run(Wallet::settle(
+        store,
+        &account,
+        &request,
+        &token,
+        usd(30),
+        &sample_basis(),
+    )));
     assert_eq!(available(store, drive, &account), 70);
     assert_books(store);
 }
@@ -650,6 +707,7 @@ fn credit_pair(
             direction: Direction::Debit,
             amount: usd(minor),
             at: UnixMillis(at),
+            basis: None,
         },
         Entry {
             reference,
@@ -658,6 +716,7 @@ fn credit_pair(
             direction: Direction::Credit,
             amount: usd(minor),
             at: UnixMillis(at),
+            basis: None,
         },
     ]
 }
@@ -728,6 +787,7 @@ fn credits_write_one_ledger_pair_once<S: WalletContract, D: DriveWallet>(store: 
         &request,
         &request_id,
         usd(25),
+        &sample_basis(),
     )));
     assert_eq!(available(store, drive, &account), 75);
     assert_eq!(available(store, drive, &other), 30);
@@ -801,6 +861,7 @@ fn open_holds_keep_saved_ids_in_order<S: WalletContract, D: DriveWallet>(store: 
         &RequestId(String::from("settled")),
         &settled,
         usd(10),
+        &sample_basis(),
     )));
     assert_eq!(open_before(100), []);
     let row =
@@ -850,6 +911,7 @@ fn finish_open_holds<S: WalletContract, D: DriveWallet>(
         &listed[1].request,
         &listed[1].hold,
         usd(12),
+        &sample_basis(),
     )));
     let after_settle = store.entries();
     assert_eq!(
@@ -915,15 +977,30 @@ fn hold_token_matches_only_its_open_hold<S: WalletContract, D: DriveWallet>(stor
         &request,
         &other_id,
         usd(10),
+        &sample_basis(),
     ));
     assert!(matches!(
         settle_blocked,
         Err(WalletError::Rejected(BillingRejection::HoldMismatch))
     ));
     assert_eq!(available(store, drive, &account), 50);
-    must(drive.run(Wallet::settle(store, &account, &request, &id, usd(25))));
+    must(drive.run(Wallet::settle(
+        store,
+        &account,
+        &request,
+        &id,
+        usd(25),
+        &sample_basis(),
+    )));
     assert_eq!(available(store, drive, &account), 65);
-    let settled_again = drive.run(Wallet::settle(store, &account, &request, &wrong, usd(25)));
+    let settled_again = drive.run(Wallet::settle(
+        store,
+        &account,
+        &request,
+        &wrong,
+        usd(25),
+        &sample_basis(),
+    ));
     assert!(matches!(
         settled_again,
         Err(WalletError::Rejected(BillingRejection::AlreadySettled))
@@ -1018,6 +1095,28 @@ fn joined<T>(result: thread::Result<T>) -> T {
     match result {
         Ok(value) => value,
         Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// 契约场景结算时用的计价依据。售价是进价加百分之五。
+#[must_use]
+pub fn sample_basis() -> PricingBasis {
+    PricingBasis {
+        channel: ChannelId(String::from("ch-a")),
+        model: ModelId(String::from("gpt-4o-mini")),
+        price: SellingPriceVersionId(String::from("sp-1")),
+        cost: TokenPrices {
+            input: usd(100),
+            cached_input: usd(20),
+            output: usd(400),
+        },
+        selling: TokenPrices {
+            input: usd(105),
+            cached_input: usd(21),
+            output: usd(420),
+        },
+        customer: CustomerType::Quality,
+        at: UnixMillis(9),
     }
 }
 
