@@ -592,15 +592,18 @@ pub(super) async fn insert_entries(
     tx: &mut Tx<'_>,
     entries: &[Entry],
 ) -> Result<(), PostgresError> {
-    let mut saved: Option<(&PricingBasis, i64)> = None;
+    let mut saved: Vec<(&PricingBasis, i64)> = Vec::new();
     for entry in entries {
-        let basis_id = match (&entry.basis, saved) {
-            (None, _) => None,
-            (Some(basis), Some((last, id))) if last == basis => Some(id),
-            (Some(basis), _) => {
-                let id = basis::insert_basis(tx, basis).await?;
-                saved = Some((basis, id));
-                Some(id)
+        let basis_id = match &entry.basis {
+            None => None,
+            Some(basis) => {
+                if let Some((_, id)) = saved.iter().find(|(known, _)| *known == basis) {
+                    Some(*id)
+                } else {
+                    let id = basis::insert_basis(tx, basis).await?;
+                    saved.push((basis, id));
+                    Some(id)
+                }
             }
         };
         let (kind, account_id) = match &entry.account {
@@ -1347,6 +1350,7 @@ mod tests {
             entry(Some(&first)),
             entry(None),
             entry(Some(&second)),
+            entry(Some(&first)),
         ];
         let rows = store.call(async {
             let mut tx = store.wallet.pool.begin().await.expect("begin");
