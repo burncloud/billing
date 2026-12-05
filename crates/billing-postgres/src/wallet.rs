@@ -17,6 +17,9 @@ use crate::PostgresError;
 
 mod accounts;
 mod basis;
+mod statement;
+
+pub use statement::{AccountBalances, LedgerCursor, LedgerLine, LedgerPage, PageSize};
 
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 
@@ -98,6 +101,13 @@ fn migrations() -> Vec<Migration> {
             "settlement_basis".into(),
             MigrationType::Simple,
             include_str!("../migrations/0008_settlement_basis.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            9,
+            "statement_indexes".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0009_statement_indexes.sql").into_sql_str(),
             false,
         ),
     ]
