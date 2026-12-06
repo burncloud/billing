@@ -345,7 +345,9 @@ mod tests {
     use std::future::Future;
 
     use billing::errors::{BillingRejection, WalletError};
-    use billing::model::{PendingHold, PricingBasis, DEFAULT_USD_OVERDRAFT_LIMIT};
+    use billing::model::{
+        PendingHold, PricingBasis, SellingPriceVersionId, DEFAULT_USD_OVERDRAFT_LIMIT,
+    };
     use billing::ports::Wallet;
     use billing_memory::{sample_basis, ManualClock};
     use kernel::model::{
@@ -486,28 +488,29 @@ mod tests {
             let req = RequestId(String::from("req-od"));
             let hold_id = ok(wallet.hold(&account, &req, &key, None, usd(100)).await);
             let mut basis_a = sample_basis();
-            basis_a.price_version = String::from("v-saved");
+            basis_a.price = SellingPriceVersionId(String::from("v-saved"));
             let mut basis_b = sample_basis();
-            basis_b.price_version = String::from("v-actual");
+            basis_b.price = SellingPriceVersionId(String::from("v-actual"));
             ok(wallet
                 .save_hold_basis(&account, &req, &hold_id, &basis_a)
                 .await);
             let huge = usd(100 + DEFAULT_USD_OVERDRAFT_LIMIT + 5);
+            let res = wallet.settle(&account, &req, &hold_id, huge, &basis_b).await;
             assert!(matches!(
-                wallet.settle(&account, &req, &hold_id, huge, &basis_b).await,
+                res,
                 Err(WalletError::Rejected(
                     BillingRejection::OverdraftLimitExceeded
                 ))
             ));
             let stored = ok(wallet.hold_settlement_context(&account, &req).await);
             assert_eq!(stored.as_ref().map(|c| &c.basis), Some(&basis_b));
+            let conflict = usd(huge.minor_units + 1);
+            let bad = wallet
+                .settle(&account, &req, &hold_id, conflict, &basis_b)
+                .await;
             assert!(matches!(
-                wallet
-                    .settle(&account, &req, &hold_id, usd(huge.minor_units + 1), &basis_b)
-                    .await,
-                Err(WalletError::Storage(
-                    PostgresError::SettlementContextConflict
-                ))
+                bad,
+                Err(WalletError::Storage(PostgresError::UnknownEntry))
             ));
 
             let scanner = HoldScanner::new(&wallet);

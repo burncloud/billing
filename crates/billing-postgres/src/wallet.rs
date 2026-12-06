@@ -214,9 +214,7 @@ impl<C: Clock + Sync> Wallet for PostgresWallet<C> {
                     .await?;
             if committed.basis != *basis || committed.resolved_amount != Some(amount) {
                 tx.rollback().await.map_err(storage)?;
-                return Err(WalletError::Storage(
-                    PostgresError::SettlementContextConflict,
-                ));
+                return Err(WalletError::Storage(PostgresError::UnknownEntry));
             }
             tx.commit().await.map_err(storage)?;
             return result;
