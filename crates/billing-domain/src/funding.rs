@@ -74,7 +74,8 @@ pub fn post_credit(request: &CreditRequest<'_>) -> Result<CreditPosting, Funding
         None => {}
     }
     let row = request.row.ok_or(FundingRejection::NotOpened)?;
-    let credit = i64::try_from(request.amount.minor_units).map_err(|_| FundingRejection::Overflow)?;
+    let credit =
+        i64::try_from(request.amount.minor_units).map_err(|_| FundingRejection::Overflow)?;
     let available = row
         .available
         .checked_add(credit)

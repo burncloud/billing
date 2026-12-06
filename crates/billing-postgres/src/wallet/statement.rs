@@ -254,7 +254,9 @@ mod tests {
     use billing::model::{EntryRef, HoldId};
     use billing::ports::Wallet;
     use billing_memory::{sample_basis, ManualClock};
-    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
+    use kernel::model::{
+        AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis,
+    };
 
     use super::{AccountBalances, LedgerCursor, LedgerLine, LedgerPage, PageSize};
     use crate::testdb::{database_url, schema_pool};

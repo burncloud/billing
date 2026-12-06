@@ -286,8 +286,8 @@ pub fn post_release(request: &ReleaseRequest<'_>) -> Result<Posted, WalletError<
         .minor_units
         .checked_sub(open.amount.minor_units)
         .ok_or(WalletError::Storage(StorageFault::HeldBelowOpen))?;
-    let refund = i64::try_from(open.amount.minor_units)
-        .map_err(|_| rejected(BillingRejection::Overflow))?;
+    let refund =
+        i64::try_from(open.amount.minor_units).map_err(|_| rejected(BillingRejection::Overflow))?;
     let available = request
         .balance
         .available

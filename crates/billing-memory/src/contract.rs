@@ -657,7 +657,7 @@ fn accounts_open_and_credits_apply_once<S: WalletContract, D: DriveWallet>(store
     assert_eq!(available(store, drive, &other), 7);
     let funds = must(store.funds(Currency::Usd));
     assert_eq!(must(deposits_in(&store.entries(), Currency::Usd)), 112);
-    assert_eq!(funds.available + funds.held, 112);
+    assert_eq!(funds.available + i128::from(funds.held), 112);
     assert_books(store);
 }
 
@@ -1280,14 +1280,7 @@ fn over_hold_settlement_allows_small_overdraft_and_recovers_after_credit<
     );
     assert_eq!(available(store, drive, &account), -20);
     assert!(matches!(
-        drive.run(Wallet::hold(
-            store,
-            &account,
-            &blocked,
-            &key,
-            None,
-            usd(1)
-        )),
+        drive.run(Wallet::hold(store, &account, &blocked, &key, None, usd(1))),
         Err(WalletError::Rejected(BillingRejection::InsufficientBalance))
     ));
 

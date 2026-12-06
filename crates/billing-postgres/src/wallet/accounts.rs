@@ -126,9 +126,7 @@ async fn credit_in(
     .map_err(credit_storage)?;
     let funding = match row {
         Some(row) => Some(FundingRow {
-            available: row
-                .try_get::<i64, _>("available")
-                .map_err(credit_storage)?,
+            available: row.try_get::<i64, _>("available").map_err(credit_storage)?,
             deposited: unsigned(&row, "deposited").map_err(FundingError::Storage)?,
         }),
         None => None,

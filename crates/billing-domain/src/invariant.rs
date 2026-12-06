@@ -128,12 +128,11 @@ pub fn check_ledger(
             });
         }
         seen[index] = true;
-        let left = row
-            .available
-            .checked_add(i128::from(row.held))
-            .ok_or(InvariantViolation::Overflow {
+        let left = row.available.checked_add(i128::from(row.held)).ok_or(
+            InvariantViolation::Overflow {
                 currency: row.currency,
-            })?;
+            },
+        )?;
         let right = i128::from(deposits_in(entries, row.currency)?) - i128::from(row.revenue);
         if left != right {
             return Err(InvariantViolation::NotConserved {
@@ -285,7 +284,9 @@ mod tests {
         SettleRequest, SpendSoFar, WalletSnapshot,
     };
     use billing::model::{Direction, Entry, EntryRef, LedgerAccount};
-    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
+    use kernel::model::{
+        AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis,
+    };
 
     fn must<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
         match result {
