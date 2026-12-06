@@ -294,9 +294,7 @@ async fn hold_in(
     }))?;
     write_balance(tx, account, posted.balance).await?;
     let hold_id = insert_open_hold(tx, now, account, request, key, amount).await?;
-    insert_entries(tx, &posted.entries)
-        .await
-        .map_err(WalletError::Storage)?;
+    insert_entries(tx, &posted.entries).await?;
     Ok(hold_id)
 }
 
@@ -333,9 +331,7 @@ async fn settle_in(
     ))?;
     write_balance(tx, account, posted.balance).await?;
     set_hold_state(tx, account, request, "settled").await?;
-    insert_entries(tx, &posted.entries)
-        .await
-        .map_err(WalletError::Storage)?;
+    insert_entries(tx, &posted.entries).await?;
     Ok(())
 }
 
@@ -366,9 +362,7 @@ async fn release_in(
     }))?;
     write_balance(tx, account, posted.balance).await?;
     set_hold_state(tx, account, request, "released").await?;
-    insert_entries(tx, &posted.entries)
-        .await
-        .map_err(WalletError::Storage)?;
+    insert_entries(tx, &posted.entries).await?;
     Ok(())
 }
 
@@ -591,7 +585,7 @@ async fn set_hold_state(
 pub(super) async fn insert_entries(
     tx: &mut Tx<'_>,
     entries: &[Entry],
-) -> Result<(), PostgresError> {
+) -> Result<(), WalletError<PostgresError>> {
     let mut saved: Vec<(&PricingBasis, i64)> = Vec::new();
     for entry in entries {
         let basis_id = match &entry.basis {
@@ -606,37 +600,48 @@ pub(super) async fn insert_entries(
                 }
             }
         };
-        let (kind, account_id) = match &entry.account {
-            LedgerAccount::Available(id) => ("available", Some(id.0.as_str())),
-            LedgerAccount::Held(id) => ("held", Some(id.0.as_str())),
-            LedgerAccount::Revenue => ("revenue", None),
-            LedgerAccount::Funding => ("funding", None),
-        };
-        let (reference_kind, reference) = match &entry.reference {
-            EntryRef::Request(id) => ("request", id.0.as_str()),
-            EntryRef::Credit(id) => ("credit", id.0.as_str()),
-        };
-        let direction = match entry.direction {
-            Direction::Debit => "debit",
-            Direction::Credit => "credit",
-        };
-        sqlx::query(
-            "INSERT INTO entries (reference, reference_kind, account_kind, account_id, entry_key, direction, currency, amount, at, basis_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
-        .bind(reference)
-        .bind(reference_kind)
-        .bind(kind)
-        .bind(account_id)
-        .bind(entry.key.as_ref().map(|key| key.0.as_str()))
-        .bind(direction)
-        .bind(currency_code(entry.amount.currency))
-        .bind(i64::try_from(entry.amount.minor_units).map_err(|_| PostgresError::AmountOutOfRange)?)
-        .bind(i64::try_from(entry.at.0).map_err(|_| PostgresError::ClockOutOfRange)?)
-        .bind(basis_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(database)?;
+        insert_entry_row(tx, entry, basis_id)
+            .await
+            .map_err(WalletError::Storage)?;
     }
+    Ok(())
+}
+
+pub(super) async fn insert_entry_row(
+    tx: &mut Tx<'_>,
+    entry: &Entry,
+    basis_id: Option<i64>,
+) -> Result<(), PostgresError> {
+    let (kind, account_id) = match &entry.account {
+        LedgerAccount::Available(id) => ("available", Some(id.0.as_str())),
+        LedgerAccount::Held(id) => ("held", Some(id.0.as_str())),
+        LedgerAccount::Revenue => ("revenue", None),
+        LedgerAccount::Funding => ("funding", None),
+    };
+    let (reference_kind, reference) = match &entry.reference {
+        EntryRef::Request(id) => ("request", id.0.as_str()),
+        EntryRef::Credit(id) => ("credit", id.0.as_str()),
+    };
+    let direction = match entry.direction {
+        Direction::Debit => "debit",
+        Direction::Credit => "credit",
+    };
+    sqlx::query(
+        "INSERT INTO entries (reference, reference_kind, account_kind, account_id, entry_key, direction, currency, amount, at, basis_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(reference)
+    .bind(reference_kind)
+    .bind(kind)
+    .bind(account_id)
+    .bind(entry.key.as_ref().map(|key| key.0.as_str()))
+    .bind(direction)
+    .bind(currency_code(entry.amount.currency))
+    .bind(i64::try_from(entry.amount.minor_units).map_err(|_| PostgresError::AmountOutOfRange)?)
+    .bind(i64::try_from(entry.at.0).map_err(|_| PostgresError::ClockOutOfRange)?)
+    .bind(basis_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(database)?;
     Ok(())
 }
 
@@ -974,9 +979,7 @@ mod tests {
         .await
         .map_err(storage)?;
         let seed = CreditId(format!("seed-{}", SEEDS.fetch_add(1, Ordering::Relaxed)));
-        super::insert_entries(tx, &credit_entries(account, &seed, amount, now))
-            .await
-            .map_err(WalletError::Storage)?;
+        super::insert_entries(tx, &credit_entries(account, &seed, amount, now)).await?;
         Ok(())
     }
 
@@ -1365,6 +1368,70 @@ mod tests {
         });
         assert_eq!(rows, 2);
         assert_eq!(store.entries(), entries);
+    }
+
+    #[test]
+    fn insert_entries_rejects_non_usd_mixed_and_overflow_basis_without_writing_rows() {
+        use billing::model::{Direction, Entry, EntryRef, LedgerAccount, PricingBasis};
+        const PAST_I64: u64 = 9_223_372_036_854_775_808;
+
+        let url = database_url();
+        let drive = TokioDrive::start();
+        let store = drive_open(&url, drive.runtime.handle());
+        let entry = |basis: PricingBasis| Entry {
+            reference: EntryRef::Request(RequestId(String::from("r"))),
+            account: LedgerAccount::Revenue,
+            key: None,
+            direction: Direction::Credit,
+            amount: usd(1),
+            at: UnixMillis(3),
+            basis: Some(basis),
+        };
+        let mut all_cny = sample_basis();
+        all_cny.cost.input.currency = Currency::Cny;
+        all_cny.cost.cached_input.currency = Currency::Cny;
+        all_cny.cost.output.currency = Currency::Cny;
+        all_cny.selling.input.currency = Currency::Cny;
+        all_cny.selling.cached_input.currency = Currency::Cny;
+        all_cny.selling.output.currency = Currency::Cny;
+        let mut cost_cny = sample_basis();
+        cost_cny.cost.output.currency = Currency::Cny;
+        let mut selling_cny = sample_basis();
+        selling_cny.selling.cached_input.currency = Currency::Cny;
+        let mut at_overflow = sample_basis();
+        at_overflow.at = UnixMillis(PAST_I64);
+        let mut cost_overflow = sample_basis();
+        cost_overflow.cost.output.minor_units = PAST_I64;
+        let mut selling_overflow = sample_basis();
+        selling_overflow.selling.input.minor_units = PAST_I64;
+
+        let cases = [
+            (all_cny, BillingRejection::UnsupportedCurrency),
+            (cost_cny, BillingRejection::UnsupportedCurrency),
+            (selling_cny, BillingRejection::UnsupportedCurrency),
+            (at_overflow, BillingRejection::Overflow),
+            (cost_overflow, BillingRejection::Overflow),
+            (selling_overflow, BillingRejection::Overflow),
+        ];
+        for (bad, expected) in cases {
+            let result = store.call(async {
+                let mut tx = store.wallet.pool.begin().await.expect("begin");
+                super::insert_entries(&mut tx, &[entry(bad)]).await
+            });
+            assert!(matches!(result, Err(WalletError::Rejected(got)) if got == expected));
+        }
+        let counts = store.call(async {
+            let bases: i64 = sqlx::query_scalar("SELECT count(*) FROM settlement_bases")
+                .fetch_one(&store.wallet.pool)
+                .await
+                .expect("bases");
+            let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM entries")
+                .fetch_one(&store.wallet.pool)
+                .await
+                .expect("entries");
+            (bases, entries)
+        });
+        assert_eq!(counts, (0, 0));
     }
 
     #[test]

@@ -17,8 +17,9 @@ pub use invariant::{
 };
 pub use kernel::model::CreditId;
 pub use posting::{
-    post_hold, post_release, post_settle, post_settle_priced, ExistingHold, HoldRequest, OpenHold,
-    Posted, ReleaseRequest, SettleRequest, SpendSoFar, StorageFault, WalletSnapshot,
+    post_hold, post_release, post_settle, post_settle_priced, validate_pricing_basis, ExistingHold,
+    HoldRequest, OpenHold, Posted, ReleaseRequest, SettleRequest, SpendSoFar, StorageFault,
+    WalletSnapshot,
 };
 pub use price_book::{DuplicateModel, PriceBook, PriceLookupError};
 pub use pricing::{

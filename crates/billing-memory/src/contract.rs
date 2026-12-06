@@ -112,6 +112,8 @@ where
     credits_write_one_ledger_pair_once(&new_store(), drive);
     deposits_and_credits_share_the_ledger(&new_store(), drive);
     open_holds_keep_saved_ids_in_order(&new_store(), drive);
+    settle_rejects_non_usd_and_mixed_currency_basis(&new_store(), drive);
+    settle_rejects_basis_overflow_consistently(&new_store(), drive);
 }
 
 fn missing_row_is_not_created<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
@@ -1016,6 +1018,162 @@ fn hold_token_matches_only_its_open_hold<S: WalletContract, D: DriveWallet>(stor
         released_again,
         Err(WalletError::Rejected(BillingRejection::AlreadyReleased))
     ));
+    assert_books(store);
+}
+
+fn settle_rejects_non_usd_and_mixed_currency_basis<S: WalletContract, D: DriveWallet>(
+    store: &S,
+    drive: &D,
+) {
+    let account = AccountId(String::from("basis-ccy"));
+    let key = KeyId(String::from("basis-ccy-key"));
+    let request = RequestId(String::from("basis-ccy-req"));
+    must(store.deposit(&account, usd(100)));
+    let hold_id = must(drive.run(Wallet::hold(store, &account, &request, &key, None, usd(40))));
+    let before = store.entries().len();
+    let mut all_cny = sample_basis();
+    all_cny.cost.input.currency = Currency::Cny;
+    all_cny.cost.cached_input.currency = Currency::Cny;
+    all_cny.cost.output.currency = Currency::Cny;
+    all_cny.selling.input.currency = Currency::Cny;
+    all_cny.selling.cached_input.currency = Currency::Cny;
+    all_cny.selling.output.currency = Currency::Cny;
+    let mut cases = vec![all_cny];
+    let mutators: [fn(&mut PricingBasis); 6] = [
+        |basis| basis.cost.input.currency = Currency::Cny,
+        |basis| basis.cost.cached_input.currency = Currency::Cny,
+        |basis| basis.cost.output.currency = Currency::Cny,
+        |basis| basis.selling.input.currency = Currency::Cny,
+        |basis| basis.selling.cached_input.currency = Currency::Cny,
+        |basis| basis.selling.output.currency = Currency::Cny,
+    ];
+    for mutate in mutators {
+        let mut basis = sample_basis();
+        mutate(&mut basis);
+        cases.push(basis);
+    }
+    for bad in &cases {
+        let result = drive.run(Wallet::settle(
+            store,
+            &account,
+            &request,
+            &hold_id,
+            usd(25),
+            bad,
+        ));
+        assert_eq!(
+            result,
+            Err(WalletError::Rejected(BillingRejection::UnsupportedCurrency))
+        );
+        assert_eq!(available(store, drive, &account), 60);
+        assert_eq!(
+            must(drive.run(Wallet::held(store, &account, &request))),
+            usd(40)
+        );
+        assert_eq!(store.entries().len(), before);
+    }
+    must(drive.run(Wallet::settle(
+        store,
+        &account,
+        &request,
+        &hold_id,
+        usd(25),
+        &sample_basis(),
+    )));
+    assert_eq!(available(store, drive, &account), 75);
+    assert_books(store);
+}
+
+fn settle_rejects_basis_overflow_consistently<S: WalletContract, D: DriveWallet>(
+    store: &S,
+    drive: &D,
+) {
+    const MAX_I64: u64 = 9_223_372_036_854_775_807;
+    const PAST_I64: u64 = 9_223_372_036_854_775_808;
+
+    let account = AccountId(String::from("basis-ovf"));
+    let key = KeyId(String::from("basis-ovf-key"));
+    let edge_req = RequestId(String::from("basis-edge"));
+    let over_req = RequestId(String::from("basis-over"));
+    must(store.deposit(&account, usd(100)));
+    let edge_hold = must(drive.run(Wallet::hold(
+        store,
+        &account,
+        &edge_req,
+        &key,
+        None,
+        usd(20),
+    )));
+    let over_hold = must(drive.run(Wallet::hold(
+        store,
+        &account,
+        &over_req,
+        &key,
+        None,
+        usd(40),
+    )));
+    let mut edge = sample_basis();
+    edge.at = UnixMillis(MAX_I64);
+    edge.cost.input.minor_units = MAX_I64;
+    edge.cost.cached_input.minor_units = MAX_I64;
+    edge.cost.output.minor_units = MAX_I64;
+    edge.selling.input.minor_units = MAX_I64;
+    edge.selling.cached_input.minor_units = MAX_I64;
+    edge.selling.output.minor_units = MAX_I64;
+    must(drive.run(Wallet::settle(
+        store,
+        &account,
+        &edge_req,
+        &edge_hold,
+        usd(10),
+        &edge,
+    )));
+    let edge_ref = EntryRef::Request(edge_req);
+    assert!(store
+        .entries()
+        .iter()
+        .any(|entry| entry.reference == edge_ref && entry.basis.as_ref() == Some(&edge)));
+    let before = store.entries().len();
+    let mutators: [fn(&mut PricingBasis); 7] = [
+        |basis| basis.at = UnixMillis(PAST_I64),
+        |basis| basis.cost.input.minor_units = PAST_I64,
+        |basis| basis.cost.cached_input.minor_units = PAST_I64,
+        |basis| basis.cost.output.minor_units = PAST_I64,
+        |basis| basis.selling.input.minor_units = PAST_I64,
+        |basis| basis.selling.cached_input.minor_units = PAST_I64,
+        |basis| basis.selling.output.minor_units = PAST_I64,
+    ];
+    for mutate in mutators {
+        let mut bad = sample_basis();
+        mutate(&mut bad);
+        let result = drive.run(Wallet::settle(
+            store,
+            &account,
+            &over_req,
+            &over_hold,
+            usd(25),
+            &bad,
+        ));
+        assert_eq!(
+            result,
+            Err(WalletError::Rejected(BillingRejection::Overflow))
+        );
+        assert_eq!(available(store, drive, &account), 50);
+        assert_eq!(
+            must(drive.run(Wallet::held(store, &account, &over_req))),
+            usd(40)
+        );
+        assert_eq!(store.entries().len(), before);
+    }
+    must(drive.run(Wallet::settle(
+        store,
+        &account,
+        &over_req,
+        &over_hold,
+        usd(25),
+        &sample_basis(),
+    )));
+    assert_eq!(available(store, drive, &account), 65);
     assert_books(store);
 }
 
