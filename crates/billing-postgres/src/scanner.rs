@@ -473,7 +473,7 @@ mod tests {
                 .scan_once(UnixMillis(1_000 + SETTLE_AGE_MILLIS + 1))
                 .await);
             assert_eq!((after.scanned, after.settled), (1, 1));
-            assert!(after.alerts.is_empty());
+            assert_eq!(after.alerts, Vec::new());
             assert_eq!(
                 ok(wallet.balance(&account, Currency::Usd).await),
                 signed_usd(-30)
@@ -495,7 +495,9 @@ mod tests {
                 .save_hold_basis(&account, &req, &hold_id, &basis_a)
                 .await);
             let huge = usd(100 + DEFAULT_USD_OVERDRAFT_LIMIT + 5);
-            let res = wallet.settle(&account, &req, &hold_id, huge, &basis_b).await;
+            let res = wallet
+                .settle(&account, &req, &hold_id, huge, &basis_b)
+                .await;
             assert!(matches!(
                 res,
                 Err(WalletError::Rejected(
@@ -532,7 +534,7 @@ mod tests {
                 .scan_once(UnixMillis(1_000 + EXPIRE_AGE_MILLIS + 600_010))
                 .await);
             assert_eq!(retried.settled, 1);
-            assert!(retried.alerts.is_empty());
+            assert_eq!(retried.alerts, Vec::new());
             assert_eq!(
                 ok(wallet.balance(&account, Currency::Usd).await),
                 signed_usd(-5_000_000_000)
@@ -551,7 +553,7 @@ mod tests {
                 .scan_once(UnixMillis(2_000 + EXPIRE_AGE_MILLIS))
                 .await);
             assert_eq!(counts(&mid), (1, 0, 0, 0, 1));
-            assert!(mid.alerts.is_empty());
+            assert_eq!(mid.alerts, Vec::new());
             assert_eq!(
                 ok(wallet.balance(&account, Currency::Usd).await),
                 signed_usd(30)
