@@ -1414,24 +1414,23 @@ mod tests {
             (selling_overflow, BillingRejection::Overflow),
         ];
         for (bad, expected) in cases {
-            let result = store.call(async {
+            let (result, counts) = store.call(async {
                 let mut tx = store.wallet.pool.begin().await.expect("begin");
-                super::insert_entries(&mut tx, &[entry(bad)]).await
+                let result = super::insert_entries(&mut tx, &[entry(bad)]).await;
+                let bases: i64 = sqlx::query_scalar("SELECT count(*) FROM settlement_bases")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .expect("bases");
+                let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM entries")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .expect("entries");
+                tx.rollback().await.expect("rollback");
+                (result, (bases, entries))
             });
             assert!(matches!(result, Err(WalletError::Rejected(got)) if got == expected));
+            assert_eq!(counts, (0, 0));
         }
-        let counts = store.call(async {
-            let bases: i64 = sqlx::query_scalar("SELECT count(*) FROM settlement_bases")
-                .fetch_one(&store.wallet.pool)
-                .await
-                .expect("bases");
-            let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM entries")
-                .fetch_one(&store.wallet.pool)
-                .await
-                .expect("entries");
-            (bases, entries)
-        });
-        assert_eq!(counts, (0, 0));
     }
 
     #[test]
