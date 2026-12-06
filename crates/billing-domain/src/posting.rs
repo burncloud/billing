@@ -179,16 +179,50 @@ pub fn post_settle(request: &SettleRequest<'_>) -> Result<Posted, WalletError<St
     })
 }
 
-/// 与 [`post_settle`] 判定相同，写出的每一条分录的 `basis` 都是 `Some(basis)`，与传入值相同。`Wallet::settle` 的实现用它。
+/// 校验结算依据：进价与售价的六项单价币种必须全部为 `USD`，且 `at` 与六项单价不得超过 `i64::MAX`。
+///
+/// 多个条件同时不满足时先报币种再报溢出。
 ///
 /// # Errors
 ///
-/// 同 [`post_settle`]。
+/// 进价或售价中任一单价的币种不是 `Currency::Usd`（含全非 `USD` 与混用币种）时返回
+/// `BillingRejection::UnsupportedCurrency`。`at` 或任一单价超过 `i64::MAX` 时返回
+/// `BillingRejection::Overflow`。
+pub fn validate_pricing_basis(basis: &PricingBasis) -> Result<(), BillingRejection> {
+    let prices = [
+        basis.cost.input,
+        basis.cost.cached_input,
+        basis.cost.output,
+        basis.selling.input,
+        basis.selling.cached_input,
+        basis.selling.output,
+    ];
+    if prices.iter().any(|price| price.currency != Currency::Usd) {
+        return Err(BillingRejection::UnsupportedCurrency);
+    }
+    if i64::try_from(basis.at.0).is_err()
+        || prices
+            .iter()
+            .any(|price| i64::try_from(price.minor_units).is_err())
+    {
+        return Err(BillingRejection::Overflow);
+    }
+    Ok(())
+}
+
+/// 与 [`post_settle`] 判定相同，并校验 `basis` 的单价币种与可表示范围；写出的每一条分录的 `basis` 都是 `Some(basis)`，与传入值相同。`Wallet::settle` 的实现用它。
+///
+/// # Errors
+///
+/// 同 [`post_settle`]；通过后再按 [`validate_pricing_basis`] 校验 `basis`，不合法时返回
+/// `WalletError::Rejected(BillingRejection::UnsupportedCurrency)` 或
+/// `WalletError::Rejected(BillingRejection::Overflow)`。
 pub fn post_settle_priced(
     request: &SettleRequest<'_>,
     basis: &PricingBasis,
 ) -> Result<Posted, WalletError<StorageFault>> {
     let mut posted = post_settle(request)?;
+    validate_pricing_basis(basis).map_err(rejected)?;
     for entry in &mut posted.entries {
         entry.basis = Some(basis.clone());
     }
@@ -355,9 +389,9 @@ pub(crate) fn test_basis() -> PricingBasis {
 #[cfg(test)]
 mod tests {
     use super::{
-        post_hold, post_release, post_settle, post_settle_priced, test_basis, ExistingHold,
-        HoldRequest, OpenHold, ReleaseRequest, SettleRequest, SpendSoFar, StorageFault,
-        WalletSnapshot,
+        post_hold, post_release, post_settle, post_settle_priced, test_basis,
+        validate_pricing_basis, ExistingHold, HoldRequest, OpenHold, ReleaseRequest, SettleRequest,
+        SpendSoFar, StorageFault, WalletSnapshot,
     };
 
     fn must<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
@@ -367,7 +401,7 @@ mod tests {
         }
     }
     use billing::errors::{BillingRejection, WalletError};
-    use billing::model::{Direction, KeyCap, LedgerAccount};
+    use billing::model::{Direction, KeyCap, LedgerAccount, PricingBasis};
     use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
 
     fn ids() -> (AccountId, RequestId, KeyId) {
@@ -865,5 +899,117 @@ mod tests {
         assert_eq!(posted.entries.len(), 0);
         assert_eq!(posted.balance.available.minor_units, 5);
         assert_eq!(posted.balance.held.minor_units, 1);
+    }
+
+    #[test]
+    fn post_settle_priced_rejects_non_usd_and_mixed_currency_basis() {
+        let (account, request, key) = ids();
+        let settle = |amount: u64, held: u64| SettleRequest {
+            account: &account,
+            request: &request,
+            amount: money(amount),
+            at: UnixMillis(11),
+            balance: snapshot(60, held),
+            existing: Some(ExistingHold::Open(OpenHold {
+                key: key.clone(),
+                amount: money(held),
+            })),
+        };
+        let mut all_cny = test_basis();
+        all_cny.cost.input.currency = Currency::Cny;
+        all_cny.cost.cached_input.currency = Currency::Cny;
+        all_cny.cost.output.currency = Currency::Cny;
+        all_cny.selling.input.currency = Currency::Cny;
+        all_cny.selling.cached_input.currency = Currency::Cny;
+        all_cny.selling.output.currency = Currency::Cny;
+        let mut cases = vec![all_cny];
+        let mutators: [fn(&mut PricingBasis); 6] = [
+            |basis| basis.cost.input.currency = Currency::Cny,
+            |basis| basis.cost.cached_input.currency = Currency::Cny,
+            |basis| basis.cost.output.currency = Currency::Cny,
+            |basis| basis.selling.input.currency = Currency::Cny,
+            |basis| basis.selling.cached_input.currency = Currency::Cny,
+            |basis| basis.selling.output.currency = Currency::Cny,
+        ];
+        for mutate in mutators {
+            let mut basis = test_basis();
+            mutate(&mut basis);
+            cases.push(basis);
+        }
+        for basis in &cases {
+            assert_eq!(
+                validate_pricing_basis(basis),
+                Err(BillingRejection::UnsupportedCurrency)
+            );
+            assert_eq!(
+                post_settle_priced(&settle(25, 40), basis),
+                Err(WalletError::Rejected(BillingRejection::UnsupportedCurrency))
+            );
+            assert_eq!(
+                post_settle_priced(&settle(0, 0), basis),
+                Err(WalletError::Rejected(BillingRejection::UnsupportedCurrency))
+            );
+        }
+    }
+
+    #[test]
+    fn post_settle_priced_rejects_basis_values_past_i64_max() {
+        const MAX_I64: u64 = 9_223_372_036_854_775_807;
+        const PAST_I64: u64 = 9_223_372_036_854_775_808;
+
+        let (account, request, key) = ids();
+        let settle = |amount: u64, held: u64| SettleRequest {
+            account: &account,
+            request: &request,
+            amount: money(amount),
+            at: UnixMillis(11),
+            balance: snapshot(60, held),
+            existing: Some(ExistingHold::Open(OpenHold {
+                key: key.clone(),
+                amount: money(held),
+            })),
+        };
+        let mut edge = test_basis();
+        edge.at = UnixMillis(MAX_I64);
+        edge.cost.input.minor_units = MAX_I64;
+        edge.cost.cached_input.minor_units = MAX_I64;
+        edge.cost.output.minor_units = MAX_I64;
+        edge.selling.input.minor_units = MAX_I64;
+        edge.selling.cached_input.minor_units = MAX_I64;
+        edge.selling.output.minor_units = MAX_I64;
+        assert_eq!(validate_pricing_basis(&edge), Ok(()));
+        assert!(post_settle_priced(&settle(25, 40), &edge).is_ok());
+        let mutators: [fn(&mut PricingBasis); 7] = [
+            |basis| basis.at = UnixMillis(PAST_I64),
+            |basis| basis.cost.input.minor_units = PAST_I64,
+            |basis| basis.cost.cached_input.minor_units = PAST_I64,
+            |basis| basis.cost.output.minor_units = PAST_I64,
+            |basis| basis.selling.input.minor_units = PAST_I64,
+            |basis| basis.selling.cached_input.minor_units = PAST_I64,
+            |basis| basis.selling.output.minor_units = PAST_I64,
+        ];
+        for mutate in mutators {
+            let mut basis = test_basis();
+            mutate(&mut basis);
+            assert_eq!(
+                validate_pricing_basis(&basis),
+                Err(BillingRejection::Overflow)
+            );
+            assert_eq!(
+                post_settle_priced(&settle(25, 40), &basis),
+                Err(WalletError::Rejected(BillingRejection::Overflow))
+            );
+            assert_eq!(
+                post_settle_priced(&settle(0, 0), &basis),
+                Err(WalletError::Rejected(BillingRejection::Overflow))
+            );
+        }
+        let mut both = test_basis();
+        both.at = UnixMillis(PAST_I64);
+        both.cost.input.currency = Currency::Cny;
+        assert_eq!(
+            validate_pricing_basis(&both),
+            Err(BillingRejection::UnsupportedCurrency)
+        );
     }
 }

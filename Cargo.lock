@@ -31,8 +31,8 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "billing"
-version = "0.8.0"
-source = "git+https://github.com/burncloud/next?rev=7161c0898596da1ed42aae62af65b3575393652a#7161c0898596da1ed42aae62af65b3575393652a"
+version = "0.9.0"
+source = "git+https://github.com/burncloud/next?rev=02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41#02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41"
 dependencies = [
  "kernel",
 ]
@@ -560,8 +560,8 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.8.0"
-source = "git+https://github.com/burncloud/next?rev=7161c0898596da1ed42aae62af65b3575393652a#7161c0898596da1ed42aae62af65b3575393652a"
+version = "0.9.0"
+source = "git+https://github.com/burncloud/next?rev=02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41#02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41"
 
 [[package]]
 name = "libc"

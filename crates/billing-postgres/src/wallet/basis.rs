@@ -1,4 +1,6 @@
+use billing::errors::{BillingRejection, WalletError};
 use billing::model::PricingBasis;
+use billing_domain::validate_pricing_basis;
 use kernel::model::{CustomerType, Money};
 
 use super::{currency_code, database, Tx};
@@ -17,21 +19,27 @@ const COLUMNS: [&str; 6] = [
 pub(super) async fn insert_basis(
     tx: &mut Tx<'_>,
     basis: &PricingBasis,
-) -> Result<i64, PostgresError> {
+) -> Result<i64, WalletError<PostgresError>> {
+    validate_pricing_basis(basis).map_err(WalletError::Rejected)?;
+    let at =
+        i64::try_from(basis.at.0).map_err(|_| WalletError::Rejected(BillingRejection::Overflow))?;
     let mut query = sqlx::query_scalar::<_, i64>(
         "INSERT INTO settlement_bases (channel, model, price_version, customer, at, cost_input_currency, cost_input, cost_cached_input_currency, cost_cached_input, cost_output_currency, cost_output, selling_input_currency, selling_input, selling_cached_input_currency, selling_cached_input, selling_output_currency, selling_output) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id",
     )
-        .bind(basis.channel.0.as_str())
-        .bind(basis.model.0.as_str())
-        .bind(basis.price.0.as_str())
-        .bind(customer_code(basis.customer))
-        .bind(i64::try_from(basis.at.0).map_err(|_| PostgresError::ClockOutOfRange)?);
+    .bind(basis.channel.0.as_str())
+    .bind(basis.model.0.as_str())
+    .bind(basis.price.0.as_str())
+    .bind(customer_code(basis.customer))
+    .bind(at);
     for price in prices(basis) {
-        query = query
-            .bind(currency_code(price.currency))
-            .bind(i64::try_from(price.minor_units).map_err(|_| PostgresError::AmountOutOfRange)?);
+        let minor = i64::try_from(price.minor_units)
+            .map_err(|_| WalletError::Rejected(BillingRejection::Overflow))?;
+        query = query.bind(currency_code(price.currency)).bind(minor);
     }
-    query.fetch_one(&mut **tx).await.map_err(database)
+    query
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|error| WalletError::Storage(database(error)))
 }
 
 const fn prices(basis: &PricingBasis) -> [Money; 6] {

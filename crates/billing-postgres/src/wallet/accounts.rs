@@ -10,7 +10,7 @@ use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, Unix
 use kernel::ports::Clock;
 use sqlx::Row;
 
-use super::{currency_code, database, insert_entries, money, parse_currency, PostgresWallet, Tx};
+use super::{currency_code, database, insert_entry_row, money, parse_currency, PostgresWallet, Tx};
 use crate::PostgresError;
 
 impl<C: Clock + Sync> PostgresWallet<C> {
@@ -186,9 +186,11 @@ async fn credit_in(
     .execute(&mut **tx)
     .await
     .map_err(credit_storage)?;
-    insert_entries(tx, &applied.entries)
-        .await
-        .map_err(FundingError::Storage)?;
+    for entry in &applied.entries {
+        insert_entry_row(tx, entry, None)
+            .await
+            .map_err(FundingError::Storage)?;
+    }
     Ok(Credited::Applied)
 }
 
