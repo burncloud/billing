@@ -48,12 +48,12 @@ pub struct NoExternalUsageLookup;
 impl HoldUsageLookup for NoExternalUsageLookup {
     type Error = core::convert::Infallible;
 
-    async fn lookup(
+    fn lookup(
         &self,
         _pending: &PendingHold,
         _basis: Option<&PricingBasis>,
-    ) -> Result<Option<ResolvedHoldUsage>, Self::Error> {
-        Ok(None)
+    ) -> impl Future<Output = Result<Option<ResolvedHoldUsage>, Self::Error>> + Send {
+        std::future::ready(Ok(None))
     }
 }
 
@@ -197,7 +197,7 @@ impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
                         if resolved.amount.minor_units == 0
                             && resolved.amount.currency == Currency::Usd
                         {
-                            self.release_zero_usage(pending, report).await;
+                            self.release_unreadable(pending, None, report).await;
                             return;
                         }
                         match self
@@ -244,7 +244,7 @@ impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
         }
 
         if overdue_24h {
-            self.release_expired(now, pending, report).await;
+            self.release_unreadable(pending, Some(now), report).await;
         } else {
             report.kept_pending += 1;
         }
@@ -297,35 +297,10 @@ impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
         }
     }
 
-    async fn release_zero_usage(&self, pending: PendingHold, report: &mut ScanReport) {
-        match self
-            .wallet
-            .release_if_unreadable(&pending.account, &pending.request, &pending.hold)
-            .await
-        {
-            Ok(ReleaseIfUnreadable::Released) => {
-                report.released_zero_usage += 1;
-            }
-            Ok(ReleaseIfUnreadable::AlreadyFinalized) => {
-                report.already_finalized += 1;
-            }
-            Ok(ReleaseIfUnreadable::AlreadyResolved) => {
-                report.kept_pending += 1;
-            }
-            Err(error) => {
-                report.kept_pending += 1;
-                report.alerts.push(ScanAlert::ReleaseFailed {
-                    pending,
-                    detail: format!("{error:?}"),
-                });
-            }
-        }
-    }
-
-    async fn release_expired(
+    async fn release_unreadable(
         &self,
-        now: UnixMillis,
         pending: PendingHold,
+        expired_at: Option<UnixMillis>,
         report: &mut ScanReport,
     ) {
         match self
@@ -334,18 +309,18 @@ impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
             .await
         {
             Ok(ReleaseIfUnreadable::Released) => {
-                report.released_expired += 1;
-                report.alerts.push(ScanAlert::ExpiredReleased {
-                    pending,
-                    released_at: now,
-                });
+                if let Some(released_at) = expired_at {
+                    report.released_expired += 1;
+                    report.alerts.push(ScanAlert::ExpiredReleased {
+                        pending,
+                        released_at,
+                    });
+                } else {
+                    report.released_zero_usage += 1;
+                }
             }
-            Ok(ReleaseIfUnreadable::AlreadyFinalized) => {
-                report.already_finalized += 1;
-            }
-            Ok(ReleaseIfUnreadable::AlreadyResolved) => {
-                report.kept_pending += 1;
-            }
+            Ok(ReleaseIfUnreadable::AlreadyFinalized) => report.already_finalized += 1,
+            Ok(ReleaseIfUnreadable::AlreadyResolved) => report.kept_pending += 1,
             Err(error) => {
                 report.kept_pending += 1;
                 report.alerts.push(ScanAlert::ReleaseFailed {
@@ -371,18 +346,18 @@ mod tests {
 
     use billing::errors::{BillingRejection, WalletError};
     use billing::model::{PendingHold, PricingBasis, DEFAULT_USD_OVERDRAFT_LIMIT};
-    use billing::ports::{Funding, Wallet};
+    use billing::ports::Wallet;
     use billing_memory::{sample_basis, ManualClock};
     use kernel::model::{
         AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis,
     };
 
     use super::{
-        HoldScanner, HoldUsageLookup, ResolvedHoldUsage, ScanAlert, DEFAULT_SCAN_INTERVAL,
-        EXPIRE_AGE_MILLIS, SETTLE_AGE_MILLIS,
+        HoldScanner, HoldUsageLookup, ResolvedHoldUsage, ScanAlert, ScanReport,
+        DEFAULT_SCAN_INTERVAL, EXPIRE_AGE_MILLIS, SETTLE_AGE_MILLIS,
     };
     use crate::testdb::{database_url, schema_pool};
-    use crate::{PostgresWallet, ReleaseIfUnreadable};
+    use crate::{PostgresError, PostgresWallet, ReleaseIfUnreadable};
 
     fn block<T>(future: impl Future<Output = T>) -> T {
         let runtime = ok(tokio::runtime::Builder::new_multi_thread()
@@ -429,6 +404,31 @@ mod tests {
         (wallet, account, KeyId(String::from("scan-key")))
     }
 
+    fn counts(report: &ScanReport) -> (usize, usize, usize, usize, usize) {
+        (
+            report.scanned,
+            report.settled,
+            report.released_zero_usage,
+            report.released_expired,
+            report.kept_pending,
+        )
+    }
+
+    async fn open_saved(
+        wallet: &PostgresWallet<ManualClock>,
+        account: &AccountId,
+        key: &KeyId,
+        name: &str,
+        amount: u64,
+    ) -> RequestId {
+        let req = RequestId(String::from(name));
+        let hold_id = ok(wallet.hold(account, &req, key, None, usd(amount)).await);
+        ok(wallet
+            .save_hold_basis(account, &req, &hold_id, &sample_basis())
+            .await);
+        req
+    }
+
     struct MapLookup {
         outcomes: BTreeMap<String, Result<Option<ResolvedHoldUsage>, &'static str>>,
     }
@@ -436,15 +436,17 @@ mod tests {
     impl HoldUsageLookup for MapLookup {
         type Error = &'static str;
 
-        async fn lookup(
+        fn lookup(
             &self,
             pending: &PendingHold,
             _basis: Option<&PricingBasis>,
-        ) -> Result<Option<ResolvedHoldUsage>, Self::Error> {
-            self.outcomes
-                .get(&pending.request.0)
-                .cloned()
-                .unwrap_or(Ok(None))
+        ) -> impl Future<Output = Result<Option<ResolvedHoldUsage>, Self::Error>> + Send {
+            std::future::ready(
+                self.outcomes
+                    .get(&pending.request.0)
+                    .cloned()
+                    .unwrap_or(Ok(None)),
+            )
         }
     }
 
@@ -483,13 +485,28 @@ mod tests {
             let (wallet, account, key) = funded_wallet(1_000, "scan-overdraft", 100).await;
             let req = RequestId(String::from("req-od"));
             let hold_id = ok(wallet.hold(&account, &req, &key, None, usd(100)).await);
+            let mut basis_a = sample_basis();
+            basis_a.price_version = String::from("v-saved");
+            let mut basis_b = sample_basis();
+            basis_b.price_version = String::from("v-actual");
+            ok(wallet
+                .save_hold_basis(&account, &req, &hold_id, &basis_a)
+                .await);
             let huge = usd(100 + DEFAULT_USD_OVERDRAFT_LIMIT + 5);
             assert!(matches!(
-                wallet
-                    .settle(&account, &req, &hold_id, huge, &sample_basis())
-                    .await,
+                wallet.settle(&account, &req, &hold_id, huge, &basis_b).await,
                 Err(WalletError::Rejected(
                     BillingRejection::OverdraftLimitExceeded
+                ))
+            ));
+            let stored = ok(wallet.hold_settlement_context(&account, &req).await);
+            assert_eq!(stored.as_ref().map(|c| &c.basis), Some(&basis_b));
+            assert!(matches!(
+                wallet
+                    .settle(&account, &req, &hold_id, usd(huge.minor_units + 1), &basis_b)
+                    .await,
+                Err(WalletError::Storage(
+                    PostgresError::SettlementContextConflict
                 ))
             ));
 
@@ -497,22 +514,11 @@ mod tests {
             let past = ok(scanner
                 .scan_once(UnixMillis(1_000 + EXPIRE_AGE_MILLIS + 10))
                 .await);
-            assert_eq!(
-                (
-                    past.scanned,
-                    past.settled,
-                    past.released_expired,
-                    past.kept_pending
-                ),
-                (1, 0, 0, 1)
-            );
+            assert_eq!(counts(&past), (1, 0, 0, 0, 1));
             assert!(matches!(
                 past.alerts.as_slice(),
-                [ScanAlert::SettleOverdraftExceeded {
-                    amount,
-                    overdue_24h: true,
-                    ..
-                }] if *amount == huge
+                [ScanAlert::SettleOverdraftExceeded { amount, overdue_24h: true, .. }]
+                    if *amount == huge
             ));
             assert_eq!(ok(wallet.held(&account, &req).await), usd(100));
 
@@ -535,20 +541,13 @@ mod tests {
     fn scanner_keeps_unreadable_until_24h_then_releases_and_alerts() {
         block(async {
             let (wallet, account, key) = funded_wallet(2_000, "scan-expire", 80).await;
-            let req = RequestId(String::from("req-unreadable"));
-            let hold_id = ok(wallet.hold(&account, &req, &key, None, usd(50)).await);
-            ok(wallet
-                .save_hold_basis(&account, &req, &hold_id, &sample_basis())
-                .await);
+            let _ = open_saved(&wallet, &account, &key, "req-unreadable", 50).await;
 
             let scanner = HoldScanner::new(&wallet);
             let mid = ok(scanner
                 .scan_once(UnixMillis(2_000 + EXPIRE_AGE_MILLIS))
                 .await);
-            assert_eq!(
-                (mid.scanned, mid.kept_pending, mid.released_expired),
-                (1, 1, 0)
-            );
+            assert_eq!(counts(&mid), (1, 0, 0, 0, 1));
             assert!(mid.alerts.is_empty());
             assert_eq!(
                 ok(wallet.balance(&account, Currency::Usd).await),
@@ -557,7 +556,7 @@ mod tests {
 
             let expired_at = UnixMillis(2_000 + EXPIRE_AGE_MILLIS + 1);
             let expired = ok(scanner.scan_once(expired_at).await);
-            assert_eq!((expired.scanned, expired.released_expired), (1, 1));
+            assert_eq!(counts(&expired), (1, 0, 0, 1, 0));
             assert!(matches!(
                 expired.alerts.as_slice(),
                 [ScanAlert::ExpiredReleased { released_at, .. }] if *released_at == expired_at
@@ -573,21 +572,9 @@ mod tests {
     fn scanner_checks_external_lookup_before_24h_release_and_never_releases_on_lookup_error() {
         block(async {
             let (wallet, account, key) = funded_wallet(3_000, "scan-lookup", 300).await;
-            let r1 = RequestId(String::from("req-recovered"));
-            let r2 = RequestId(String::from("req-zero"));
-            let r3 = RequestId(String::from("req-err"));
-            let h1 = ok(wallet.hold(&account, &r1, &key, None, usd(50)).await);
-            let h2 = ok(wallet.hold(&account, &r2, &key, None, usd(40)).await);
-            let h3 = ok(wallet.hold(&account, &r3, &key, None, usd(30)).await);
-            ok(wallet
-                .save_hold_basis(&account, &r1, &h1, &sample_basis())
-                .await);
-            ok(wallet
-                .save_hold_basis(&account, &r2, &h2, &sample_basis())
-                .await);
-            ok(wallet
-                .save_hold_basis(&account, &r3, &h3, &sample_basis())
-                .await);
+            let _ = open_saved(&wallet, &account, &key, "req-recovered", 50).await;
+            let _ = open_saved(&wallet, &account, &key, "req-zero", 40).await;
+            let r3 = open_saved(&wallet, &account, &key, "req-err", 30).await;
 
             let resolved = |minor| ResolvedHoldUsage {
                 amount: usd(minor),
@@ -602,16 +589,7 @@ mod tests {
             let report = ok(scanner
                 .scan_once(UnixMillis(3_000 + EXPIRE_AGE_MILLIS + 50))
                 .await);
-            assert_eq!(
-                (
-                    report.scanned,
-                    report.settled,
-                    report.released_zero_usage,
-                    report.released_expired,
-                    report.kept_pending,
-                ),
-                (3, 1, 1, 0, 1)
-            );
+            assert_eq!(counts(&report), (3, 1, 1, 0, 1));
             assert!(matches!(
                 report.alerts.as_slice(),
                 [ScanAlert::LookupFailed { .. }]

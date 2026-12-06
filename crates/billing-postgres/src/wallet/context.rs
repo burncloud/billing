@@ -178,22 +178,35 @@ pub(super) async fn record_settlement_in(
         if ctx.resolved_amount.is_some() {
             return Ok(ctx);
         }
-        if ctx.basis != *basis {
-            return Err(WalletError::Storage(PostgresError::UnknownEntry));
+        if ctx.basis == *basis {
+            sqlx::query(
+                "UPDATE hold_settlement_contexts SET resolved_currency = $3, resolved_amount = $4 \
+                 WHERE account = $1 AND request = $2",
+            )
+            .bind(account.0.as_str())
+            .bind(request.0.as_str())
+            .bind(currency_code(amount.currency))
+            .bind(amount_i64)
+            .execute(&mut **tx)
+            .await
+            .map_err(storage)?;
+        } else {
+            let basis_id = insert_basis(tx, basis).await?;
+            sqlx::query(
+                "UPDATE hold_settlement_contexts SET basis_id = $3, resolved_currency = $4, resolved_amount = $5 \
+                 WHERE account = $1 AND request = $2",
+            )
+            .bind(account.0.as_str())
+            .bind(request.0.as_str())
+            .bind(basis_id)
+            .bind(currency_code(amount.currency))
+            .bind(amount_i64)
+            .execute(&mut **tx)
+            .await
+            .map_err(storage)?;
         }
-        sqlx::query(
-            "UPDATE hold_settlement_contexts SET resolved_currency = $3, resolved_amount = $4 \
-             WHERE account = $1 AND request = $2",
-        )
-        .bind(account.0.as_str())
-        .bind(request.0.as_str())
-        .bind(currency_code(amount.currency))
-        .bind(amount_i64)
-        .execute(&mut **tx)
-        .await
-        .map_err(storage)?;
         return Ok(HoldSettlementContext {
-            basis: ctx.basis,
+            basis: basis.clone(),
             resolved_amount: Some(amount),
         });
     }

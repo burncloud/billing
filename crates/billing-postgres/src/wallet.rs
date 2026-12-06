@@ -209,8 +209,15 @@ impl<C: Clock + Sync> Wallet for PostgresWallet<C> {
             ))
         ) && billing_domain::validate_pricing_basis(basis).is_ok()
         {
-            let _ = context::record_settlement_in(&mut tx, account, request, hold, amount, basis)
-                .await?;
+            let committed =
+                context::record_settlement_in(&mut tx, account, request, hold, amount, basis)
+                    .await?;
+            if committed.basis != *basis || committed.resolved_amount != Some(amount) {
+                tx.rollback().await.map_err(storage)?;
+                return Err(WalletError::Storage(
+                    PostgresError::SettlementContextConflict,
+                ));
+            }
             tx.commit().await.map_err(storage)?;
             return result;
         }

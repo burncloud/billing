@@ -26,4 +26,6 @@ pub enum PostgresError {
     },
     #[error("价格表里有重复模型")]
     DuplicateModel,
+    #[error("结算请求与已确认的待补结账单冲突")]
+    SettlementContextConflict,
 }
