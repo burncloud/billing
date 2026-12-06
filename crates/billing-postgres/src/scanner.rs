@@ -62,43 +62,30 @@ impl HoldUsageLookup for NoExternalUsageLookup {
 pub enum ScanAlert {
     /// 补结会超出允许的负余额下限，冻结保持未结束待充值后补结（超过 24 小时也不自动释放）。
     SettleOverdraftExceeded {
-        /// 受影响的冻结。
         pending: PendingHold,
-        /// 本次尝试补结的金额。
         amount: Money,
-        /// 是否已创建超过 24 小时。
         overdue_24h: bool,
     },
     /// 补结因存储或数据异常失败，冻结保持未结束待人工或下轮重试（超过 24 小时也不自动释放）。
     SettleFailed {
-        /// 受影响的冻结。
         pending: PendingHold,
-        /// 本次尝试补结的金额。
         amount: Money,
-        /// 错误摘要。
         detail: String,
-        /// 是否已创建超过 24 小时。
         overdue_24h: bool,
     },
     /// 外部用量查询出错；本次不释放冻结，留待下轮重试。
     LookupFailed {
-        /// 受影响的冻结。
         pending: PendingHold,
-        /// 错误摘要。
         detail: String,
     },
     /// 创建超过 24 小时且确认仍读不到用量，已原子释放冻结并告警。
     ExpiredReleased {
-        /// 已释放的冻结。
         pending: PendingHold,
-        /// 释放时刻。
         released_at: UnixMillis,
     },
     /// 超期释放执行失败，冻结仍保留待下轮重试。
     ReleaseFailed {
-        /// 受影响的冻结。
         pending: PendingHold,
-        /// 错误摘要。
         detail: String,
     },
 }
@@ -387,19 +374,12 @@ mod tests {
     use crate::testdb::{database_url, schema_pool};
     use crate::{PostgresWallet, ReleaseIfUnreadable};
 
-    fn runtime() -> tokio::runtime::Runtime {
-        match tokio::runtime::Builder::new_multi_thread()
+    fn block<T>(future: impl Future<Output = T>) -> T {
+        let runtime = ok(tokio::runtime::Builder::new_multi_thread()
             .enable_io()
             .enable_time()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => panic!("{error}"),
-        }
-    }
-
-    fn block<T>(future: impl Future<Output = T>) -> T {
-        runtime().block_on(future)
+            .build());
+        runtime.block_on(future)
     }
 
     fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
