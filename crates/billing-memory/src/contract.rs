@@ -6,7 +6,7 @@ use std::thread;
 use billing::errors::{BillingRejection, WalletError};
 use billing::model::{
     Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, PricingBasis, SellingPriceVersionId,
-    TokenPrices,
+    TokenPrices, DEFAULT_USD_OVERDRAFT_LIMIT,
 };
 use billing::ports::Wallet;
 use billing_domain::{
@@ -114,6 +114,8 @@ where
     open_holds_keep_saved_ids_in_order(&new_store(), drive);
     settle_rejects_non_usd_and_mixed_currency_basis(&new_store(), drive);
     settle_rejects_basis_overflow_consistently(&new_store(), drive);
+    over_hold_settlement_allows_small_overdraft_and_recovers_after_credit(&new_store(), drive);
+    overdraft_limit_exceeded_keeps_hold_open_until_credit(&new_store(), drive);
 }
 
 fn missing_row_is_not_created<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
@@ -202,7 +204,10 @@ fn hold_settle_and_release_keep_the_books<S: WalletContract, D: DriveWallet>(sto
     assert_eq!(funds.revenue, 25);
     let deposits = must(deposits_in(&store.entries(), Currency::Usd));
     assert_eq!(deposits, 100);
-    assert_eq!(funds.available + funds.held, deposits - funds.revenue);
+    assert_eq!(
+        funds.available + i128::from(funds.held),
+        i128::from(deposits) - i128::from(funds.revenue)
+    );
     assert_books(store);
 }
 
@@ -652,7 +657,7 @@ fn accounts_open_and_credits_apply_once<S: WalletContract, D: DriveWallet>(store
     assert_eq!(available(store, drive, &other), 7);
     let funds = must(store.funds(Currency::Usd));
     assert_eq!(must(deposits_in(&store.entries(), Currency::Usd)), 112);
-    assert_eq!(funds.available + funds.held, 112);
+    assert_eq!(funds.available + i128::from(funds.held), 112);
     assert_books(store);
 }
 
@@ -1213,7 +1218,7 @@ fn assert_books(store: &impl WalletContract) {
     let mut funds = Vec::new();
     for currency in [Currency::Usd, Currency::Cny] {
         let row = must(store.funds(currency));
-        let used = row.available > 0 || row.held > 0 || row.revenue > 0;
+        let used = row.available != 0 || row.held > 0 || row.revenue > 0;
         let mentioned = entries
             .iter()
             .any(|entry| entry.amount.currency == currency);
@@ -1224,8 +1229,142 @@ fn assert_books(store: &impl WalletContract) {
     assert!(check_ledger(&entries, &funds, &store.account_funds()).is_ok());
 }
 
-fn available<S: WalletContract, D: DriveWallet>(store: &S, drive: &D, account: &AccountId) -> u64 {
+fn available<S: WalletContract, D: DriveWallet>(store: &S, drive: &D, account: &AccountId) -> i64 {
     must(drive.run(Wallet::balance(store, account, Currency::Usd))).minor_units
+}
+
+fn over_hold_settlement_allows_small_overdraft_and_recovers_after_credit<
+    S: WalletContract,
+    D: DriveWallet,
+>(
+    store: &S,
+    drive: &D,
+) {
+    use billing_domain::{CreditId, Credited};
+
+    let account = AccountId(String::from("overdraft"));
+    let key = KeyId(String::from("overdraft-key"));
+    let first = RequestId(String::from("overdraft-1"));
+    let blocked = RequestId(String::from("overdraft-blocked"));
+    let blocked_zero = RequestId(String::from("overdraft-blocked-zero"));
+    let recovered = RequestId(String::from("overdraft-recovered"));
+    must(store.open_account(&account, Currency::Usd));
+    assert_eq!(
+        store.credit(&account, &CreditId(String::from("od-open")), usd(100)),
+        Ok(Credited::Applied)
+    );
+    let hold_id = must(drive.run(Wallet::hold(store, &account, &first, &key, None, usd(40))));
+    assert_eq!(available(store, drive, &account), 60);
+    must(drive.run(Wallet::settle(
+        store,
+        &account,
+        &first,
+        &hold_id,
+        usd(150),
+        &sample_basis(),
+    )));
+    assert_eq!(available(store, drive, &account), -50);
+    assert!(request_held_flat(&store.entries(), &account, &first).is_ok());
+    assert_books(store);
+
+    for (req, amt) in [(&blocked, 10), (&blocked_zero, 0)] {
+        assert!(matches!(
+            drive.run(Wallet::hold(store, &account, req, &key, None, usd(amt))),
+            Err(WalletError::Rejected(BillingRejection::InsufficientBalance))
+        ));
+    }
+
+    assert_eq!(
+        store.credit(&account, &CreditId(String::from("od-part")), usd(30)),
+        Ok(Credited::Applied)
+    );
+    assert_eq!(available(store, drive, &account), -20);
+    assert!(matches!(
+        drive.run(Wallet::hold(store, &account, &blocked, &key, None, usd(1))),
+        Err(WalletError::Rejected(BillingRejection::InsufficientBalance))
+    ));
+
+    assert_eq!(
+        store.credit(&account, &CreditId(String::from("od-full")), usd(70)),
+        Ok(Credited::Applied)
+    );
+    assert_eq!(available(store, drive, &account), 50);
+    let next_hold = must(drive.run(Wallet::hold(
+        store,
+        &account,
+        &recovered,
+        &key,
+        None,
+        usd(20),
+    )));
+    assert_eq!(available(store, drive, &account), 30);
+    must(drive.run(Wallet::release(store, &account, &recovered, &next_hold)));
+    assert_eq!(available(store, drive, &account), 50);
+    assert_books(store);
+}
+
+fn overdraft_limit_exceeded_keeps_hold_open_until_credit<S: WalletContract, D: DriveWallet>(
+    store: &S,
+    drive: &D,
+) {
+    use billing_domain::{CreditId, Credited};
+
+    let account = AccountId(String::from("overdraft-cap"));
+    let key = KeyId(String::from("overdraft-cap-key"));
+    let request = RequestId(String::from("overdraft-cap-req"));
+    must(store.open_account(&account, Currency::Usd));
+    assert_eq!(
+        store.credit(&account, &CreditId(String::from("cap-open")), usd(100)),
+        Ok(Credited::Applied)
+    );
+    let hold_id = must(drive.run(Wallet::hold(
+        store,
+        &account,
+        &request,
+        &key,
+        None,
+        usd(100),
+    )));
+    assert_eq!(available(store, drive, &account), 0);
+    let too_much = usd(100 + DEFAULT_USD_OVERDRAFT_LIMIT + 1);
+    let entries_before = store.entries().len();
+    let rejected = drive.run(Wallet::settle(
+        store,
+        &account,
+        &request,
+        &hold_id,
+        too_much,
+        &sample_basis(),
+    ));
+    assert!(matches!(
+        rejected,
+        Err(WalletError::Rejected(
+            BillingRejection::OverdraftLimitExceeded
+        ))
+    ));
+    assert_eq!(store.entries().len(), entries_before);
+    assert_eq!(
+        must(drive.run(Wallet::held(store, &account, &request))),
+        usd(100)
+    );
+    assert_eq!(available(store, drive, &account), 0);
+
+    assert_eq!(
+        store.credit(&account, &CreditId(String::from("cap-topup")), usd(1)),
+        Ok(Credited::Applied)
+    );
+    assert_eq!(available(store, drive, &account), 1);
+    must(drive.run(Wallet::settle(
+        store,
+        &account,
+        &request,
+        &hold_id,
+        too_much,
+        &sample_basis(),
+    )));
+    assert_eq!(available(store, drive, &account), -5_000_000_000);
+    assert!(request_held_flat(&store.entries(), &account, &request).is_ok());
+    assert_books(store);
 }
 
 fn usd(minor_units: u64) -> Money {

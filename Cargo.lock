@@ -31,15 +31,15 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "billing"
-version = "0.9.0"
-source = "git+https://github.com/burncloud/next?rev=02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41#02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41"
+version = "0.10.0"
+source = "git+https://github.com/burncloud/next?rev=f8ea5407b30e25a8439bac6205e6af83ba858d75#f8ea5407b30e25a8439bac6205e6af83ba858d75"
 dependencies = [
  "kernel",
 ]
 
 [[package]]
 name = "billing-domain"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "billing",
  "kernel",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "billing-memory"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "billing",
  "billing-domain",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "billing-postgres"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "billing",
  "billing-domain",
@@ -560,8 +560,8 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.9.0"
-source = "git+https://github.com/burncloud/next?rev=02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41#02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41"
+version = "0.10.0"
+source = "git+https://github.com/burncloud/next?rev=f8ea5407b30e25a8439bac6205e6af83ba858d75#f8ea5407b30e25a8439bac6205e6af83ba858d75"
 
 [[package]]
 name = "libc"
