@@ -8,8 +8,8 @@ publish.workspace = true
 description = "BurnCloud 计费纯逻辑。"
 
 [dependencies]
-billing = { git = "https://github.com/burncloud/next", rev = "eafa5b95344f3a6c66a8e9b7b5235528eabf6dbd", version = "=0.10.0" }
-kernel = { git = "https://github.com/burncloud/next", rev = "eafa5b95344f3a6c66a8e9b7b5235528eabf6dbd", version = "=0.10.0" }
+billing = { git = "https://github.com/burncloud/next", rev = "f8ea5407b30e25a8439bac6205e6af83ba858d75", version = "=0.10.0" }
+kernel = { git = "https://github.com/burncloud/next", rev = "f8ea5407b30e25a8439bac6205e6af83ba858d75", version = "=0.10.0" }
 
 [lints]
 workspace = true

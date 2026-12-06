@@ -184,6 +184,7 @@ impl WalletContract for MemoryWallet<ManualClock> {
         let credit_key = (account.clone(), credit.clone());
         let row = state.balances.get(&balance_key).map(|snapshot| FundingRow {
             available: snapshot.available.minor_units,
+            held: snapshot.held.minor_units,
             deposited: state
                 .deposits
                 .get(&balance_key)

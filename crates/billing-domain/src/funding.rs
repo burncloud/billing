@@ -16,10 +16,11 @@ pub fn check_funding_currency(currency: Currency) -> Result<(), FundingRejection
     }
 }
 
-/// 一个币种的余额行里和入账有关的两列。`available` 允许为负，入账直接冲抵负余额。
+/// 一个币种的余额行里和入账有关的列。`available` 允许为负，入账直接冲抵负余额，且保持 `available + held <= i64::MAX` 以免阻塞冻结退回或释放。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FundingRow {
     pub available: i64,
+    pub held: u64,
     pub deposited: u64,
 }
 
@@ -80,6 +81,9 @@ pub fn post_credit(request: &CreditRequest<'_>) -> Result<CreditPosting, Funding
         .available
         .checked_add(credit)
         .ok_or(FundingRejection::Overflow)?;
+    if i128::from(available) + i128::from(row.held) > i128::from(i64::MAX) {
+        return Err(FundingRejection::Overflow);
+    }
     let deposited = row
         .deposited
         .checked_add(request.amount.minor_units)
@@ -87,6 +91,7 @@ pub fn post_credit(request: &CreditRequest<'_>) -> Result<CreditPosting, Funding
     Ok(CreditPosting::Apply(CreditApplied {
         row: FundingRow {
             available,
+            held: row.held,
             deposited,
         },
         entries: credit_entries(request.account, request.credit, request.amount, request.at),
@@ -140,6 +145,7 @@ mod tests {
     fn row(available: i64, deposited: u64) -> FundingRow {
         FundingRow {
             available,
+            held: 0,
             deposited,
         }
     }
@@ -174,6 +180,7 @@ mod tests {
             row,
             FundingRow {
                 available: 50,
+                held: 0,
                 deposited: 65,
             }
         );
@@ -276,9 +283,23 @@ mod tests {
             panic!("{posting:?}");
         };
         assert_eq!(
+            post(
+                &id("c-held-overflow"),
+                usd(1),
+                Some(FundingRow {
+                    available: i64::MAX - 1,
+                    held: 1,
+                    deposited: 0,
+                }),
+                None
+            ),
+            Err(FundingRejection::Overflow)
+        );
+        assert_eq!(
             applied.row,
             FundingRow {
                 available: i64::MAX,
+                held: 0,
                 deposited: u64::MAX,
             }
         );
@@ -292,6 +313,7 @@ mod tests {
             partial.row,
             FundingRow {
                 available: -300,
+                held: 0,
                 deposited: 300,
             }
         );
@@ -304,6 +326,7 @@ mod tests {
             recovered.row,
             FundingRow {
                 available: 200,
+                held: 0,
                 deposited: 800,
             }
         );

@@ -1141,7 +1141,15 @@ mod tests {
             .entries
             .iter()
             .all(|entry| entry.basis == Some(test_basis())));
+    }
 
+    #[test]
+    fn settle_over_hold_enforces_floor_and_negative_balance_blocks_zero_hold() {
+        let (account, request, key) = ids();
+        let open = OpenHold {
+            key: key.clone(),
+            amount: money(40),
+        };
         let at_floor = must(post_settle(&SettleRequest {
             account: &account,
             request: &request,

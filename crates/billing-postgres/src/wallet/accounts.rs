@@ -117,7 +117,7 @@ async fn credit_in(
     amount: Money,
 ) -> Result<Credited, FundingError<PostgresError>> {
     let row = sqlx::query(
-        "SELECT available, deposited FROM balances WHERE account = $1 AND currency = $2 FOR UPDATE",
+        "SELECT available, held, deposited FROM balances WHERE account = $1 AND currency = $2 FOR UPDATE",
     )
     .bind(account.0.as_str())
     .bind(currency_code(amount.currency))
@@ -127,6 +127,7 @@ async fn credit_in(
     let funding = match row {
         Some(row) => Some(FundingRow {
             available: row.try_get::<i64, _>("available").map_err(credit_storage)?,
+            held: unsigned(&row, "held").map_err(FundingError::Storage)?,
             deposited: unsigned(&row, "deposited").map_err(FundingError::Storage)?,
         }),
         None => None,
@@ -217,7 +218,7 @@ mod tests {
     use billing::ports::Wallet;
     use billing_domain::{CreditId, Credited, FundingError, FundingRejection, Opened};
     use billing_memory::ManualClock;
-    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
     use sqlx::Row;
 
     use super::super::{migrations, run_migrations};
@@ -883,7 +884,13 @@ mod tests {
                 wallet.held(&account, &fresh).await,
                 Err(WalletError::Rejected(BillingRejection::HoldNotFound))
             ));
-            assert_eq!(ok(wallet.balance(&account, Currency::Usd).await), usd(6));
+            assert_eq!(
+                ok(wallet.balance(&account, Currency::Usd).await),
+                SignedMoney {
+                    currency: Currency::Usd,
+                    minor_units: 6,
+                }
+            );
             let count: i64 = ok(sqlx::query_scalar("SELECT COUNT(*) FROM credits")
                 .fetch_one(&wallet.pool)
                 .await);

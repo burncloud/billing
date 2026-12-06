@@ -1648,7 +1648,13 @@ mod tests {
             Err(WalletError::Rejected(BillingRejection::DuplicateRequest))
         ));
         let balance = store.call(store.wallet.balance(&account, Currency::Usd));
-        assert!(matches!(balance, Ok(money) if money == usd(100)));
+        assert!(matches!(
+            balance,
+            Ok(SignedMoney {
+                currency: Currency::Usd,
+                minor_units: 100
+            })
+        ));
     }
 
     #[test]
@@ -1670,6 +1676,12 @@ mod tests {
             Err(WalletError::Storage(PostgresError::Database(_)))
         ));
         let balance = store.call(store.wallet.balance(&account, Currency::Usd));
-        assert!(matches!(balance, Ok(money) if money == usd(100)));
+        assert!(matches!(
+            balance,
+            Ok(SignedMoney {
+                currency: Currency::Usd,
+                minor_units: 100
+            })
+        ));
     }
 }
