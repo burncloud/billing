@@ -32,7 +32,7 @@ cargo test --locked --workspace --all-targets --all-features
 
 当前不另做新迁移（不新增 `0010`），也不改动已合并的 `0001`–`0009`，理由如下：
 
-1. **当前未开卖、表规模极小**：现阶段新部署为空表、现有开发/测试库 `entries` 行数极小，三个部分索引的建索引与写锁耗时仅为毫秒级，不需要为在线建索引引入额外复杂度。
+1. **当前未开卖、表规模极小**：现阶段新部署为空表、现有开发/测试库 `entries` 行数极小，在**无锁竞争**的前提下三个部分索引的建索引与写锁耗时仅为毫秒级，不需要为在线建索引引入额外复杂度（若存在并发长事务或未提交写入，锁等待仍会阻塞建索引及后续写入，见下方「停机窗口与回滚」中的锁等待限制说明）。
 2. **对已执行 `0009` 的库没有收益**：普通 `CREATE INDEX` 与 `CREATE INDEX CONCURRENTLY` 产出的 B-tree 索引结构及运行时查询性能一致；已执行过 `0009` 的库三个索引已经存在，新增 `0010` 重建没有必要。
 3. **对尚未执行 `0009` 的库，新增 `0010` 仍绕不开 `0009`**：已合并的 `0001`–`0009` 不可回溯修改，`PostgresWallet::migrate()` 按版本号顺序执行（`0008 -> 0009 -> 0010`），因此新增 `0010` 无法避免 `0009` 本身的普通 `CREATE INDEX` 写锁。
 
@@ -51,18 +51,18 @@ cargo test --locked --workspace --all-targets --all-features
 
 出现以下任一情况时，必须重新评估并在合入或升级前制定在线方案或维护窗口：
 
-1. **存在停留在 `<= 0008` 的存量大库待升级到 `0009`**：上线或开卖前，若任意未执行 `0009` 的目标库 `entries` 行数达到 `>= 100,000` 行（或表体积 `>= 100 MB`，或预演环境实测执行 `0009` 写锁耗时 `> 1 秒`），不得在业务高峰期直接启动调用 `migrate()`，须按下方停机窗口执行。
+1. **存在停留在 `<= 0008` 的存量大库待升级到 `0009`**：上线或开卖前，先核查目标库 `_sqlx_migrations` 的当前实际版本；若任意未执行 `0009` 的目标库 `entries`（或待执行迁移涉及的 `holds` 等表）行数达到 `>= 100,000` 行、表体积 `>= 100 MB`，或按目标库实际迁移版本在预演环境实测**完整升级至 `0009`** 的总锁表/写锁耗时 `> 1 秒`，不得在业务高峰期直接启动调用 `migrate()`，须按下方停机窗口执行。
 2. **开卖后在热表新增索引（`>= 0010`）**：当 `entries`、`holds`、`balances`、`settlement_bases` 任一表达到 `>= 100,000` 行或实测普通 `CREATE INDEX` 写锁超过 `1 秒` 时，后续新增索引迁移不得再默认走事务内普通 `CREATE INDEX`，须改走上述在线建索引处理方案。
 3. **上线后 `0009` 索引膨胀需重建**：由运维直接在目标 schema 的非事务会话执行 `REINDEX INDEX CONCURRENTLY` 维护，不改 `0009` 也不新增应用迁移。
 
 ### 停机窗口与回滚
 
 - **停机窗口（针对尚未执行 `0009` 的库升级）**：
-  - 当前未开卖的空表或小表：无需停机窗口，直接执行 `PostgresWallet::migrate()` 即可（毫秒级写锁）。
-  - 若触发上述大表再评估阈值：先在同规模克隆库实测 `0009` 耗时以确定窗口长度，再在低峰期安排短维护窗口——摘流或暂停写入 `entries` 的网关实例，运行独立迁移任务执行 `0009` 后恢复流量。由于 `0009` 在 `sqlx` 事务内执行，若中途失败会自动回滚，不会留下 `INVALID` 或半成品索引。
+  - **空表或小表的无锁竞争前提与锁等待限制**：当前未开卖的空表或小表在**无锁竞争**的前提下无需停机窗口，直接执行 `PostgresWallet::migrate()` 的建索引与写锁耗时仅为毫秒级；但该耗时**仅在无锁竞争时成立**。即使 `entries` 为空表或仅有少量行，只要有并发事务（例如长事务、未提交写入、`idle in transaction` 或维护/备份任务）持有冲突锁，`0009` 的 `CREATE INDEX`（需 `SHARE` 锁）或更早迁移的 `ALTER TABLE`（需 `ACCESS EXCLUSIVE` 锁）仍会阻塞等锁，并使后续进入锁队列的读写请求排队堆积。因此，无论表大小，执行迁移前都应检查 `pg_stat_activity` / `pg_locks` 确认无阻塞长事务，并为迁移连接或迁移专用角色设置 `lock_timeout`（例如对迁移角色设置 `ALTER ROLE <migrator_role> SET lock_timeout = '5s'`，或在迁移任务的 `DATABASE_URL` 连接参数中追加 `options=-c%20lock_timeout%3D5000` / 使用 `PgConnectOptions::options([("lock_timeout", "5s")])`；必要时可配合 `statement_timeout` 限制单步总时长）。一旦取锁超时，PostgreSQL 返回 SQLSTATE `55P03`（`lock_not_available`）并回滚当前迁移事务，避免无限等锁与锁队列雪崩；排查并清理阻塞会话后再重试。
+  - **大表或跨多版本升级的维护窗口预演**：`PostgresWallet::migrate()` 会从目标库 `_sqlx_migrations` 的当前实际版本起，顺序执行直至 `0009` 的**全部未执行迁移**，而不仅是 `0009`。若目标库停留在更早版本（如 `<= 0007`），中途迁移（例如 `0003`、`0005`、`0006` 的数据回填与 `ALTER TABLE`，以及 `0008` 的 `ALTER TABLE entries ADD COLUMN basis_id`）会获取比 `SHARE` 更强的 `ACCESS EXCLUSIVE` 锁（同时阻塞读与写）并可能扫描/回填历史行。若触发上述大表再评估阈值，或目标库需跨多个迁移版本升级，**不要只单测 `0009`**：应先在目标库查询 `SELECT version, success FROM _sqlx_migrations ORDER BY version;` 核实当前实际迁移版本，在同规模克隆库上从该实际版本**预演完整升级**（跑完从当前版本到 `0009` 的全部待执行迁移），按完整升级的总耗时与最高锁级别（仅停写或读写均摘流）确定维护窗口长度；在低峰期按预演结果摘流后，带着上述 `lock_timeout` 限制运行独立迁移任务完成升级再恢复流量。由于 `0001`–`0009` 各自都在独立的 `sqlx` 事务内执行，单步迁移若中途失败（含取锁超时）会自动回滚该步迁移，不会留下 `INVALID` 或半成品索引。
 - **回滚策略（兼顾 `VersionMissing(9)` 与零数据丢失）**：
   - `0009` 只建索引、不改表结构与数据，但执行后会在 `_sqlx_migrations` 记录版本 `9`。`PostgresWallet::migrate()` 使用 `Migrator::with_migrations(migrations)` 且默认开启缺失版本校验（`ignore_missing = false`），因此库已执行 `0009` 后，只注册了 `0001`–`0008` 的旧二进制在启动时调用 `PostgresWallet::migrate()` 会返回 `PostgresError::Migrate`（内层 `sqlx::migrate::MigrateError::VersionMissing(9)`）；已启动未重启的旧实例读写表不受影响。
   - **推荐前滚（roll-forward）**：保持数据库、三个索引与 `_sqlx_migrations` 不变，用包含 `0009` 的版本前滚修复上层代码，数据零丢失且无滚动发布竞态。
   - **若必须回退旧二进制**：
     - 若部署已将迁移拆为独立任务、旧二进制启动不调用 `PostgresWallet::migrate()`：直接回退旧二进制即可，保留三个部分索引对旧查询完全无害，零数据丢失。
-    - 若旧二进制启动必须调用 `PostgresWallet::migrate()`：仅可在停机维护窗口执行——先停掉全部含 `0009` 的新版本实例（防止新旧并存竞态）；再在目标 schema 的非事务会话依次执行 `DROP INDEX CONCURRENTLY IF EXISTS entries_held_debit_by_account;`、`DROP INDEX CONCURRENTLY IF EXISTS entries_request_by_account;`、`DROP INDEX CONCURRENTLY IF EXISTS entries_credit_by_account;` 并核验当前 schema 的 `pg_indexes` 中三个索引均已删除；最后才删除 `_sqlx_migrations` 中 `version = 9` 的记录并启动旧二进制。**禁止**在未删齐三个索引时只删 `_sqlx_migrations` 的版本 `9` 记录（会导致下次升级重跑不带 `IF NOT EXISTS` 的 `0009` 时因 `42P07` 持续失败）；**禁止**用升级前整库备份回档（会丢失升级后的充值、冻结与结算分录）。
+    - 若旧二进制启动必须调用 `PostgresWallet::migrate()`：仅可在停机维护窗口执行，并严格遵守以下顺序——**第一步（先封住所有重放入口）**：先停用、暂停或回退**全部**可能重放 `0009` 的迁移入口，不仅包括含 `0009` 的新版本应用实例，还包括独立迁移任务、`Job`/`CronJob`/`initContainer` 重试、CI/CD 发布流水线与部署钩子、自动拉起/扩缩容控制器等任何会运行含 `0009` 二进制并调用 `PostgresWallet::migrate()` 的入口，并检查 `pg_stat_activity` / `pg_locks` 确认当前无迁移会话运行或持有 `pg_advisory_lock`（否则删掉 `_sqlx_migrations` 的版本 `9` 记录后，仍存活或自动重试的迁移入口会立刻重放 `0009`、把索引与版本 `9` 再次写回，导致旧二进制继续触发 `VersionMissing(9)` 或在清理索引途中撞上 `42P07`）；**第二步**：在目标 schema 的非事务会话依次执行 `DROP INDEX CONCURRENTLY IF EXISTS entries_held_debit_by_account;`、`DROP INDEX CONCURRENTLY IF EXISTS entries_request_by_account;`、`DROP INDEX CONCURRENTLY IF EXISTS entries_credit_by_account;` 并核验当前 schema 的 `pg_indexes` 中三个索引均已删除；**第三步**：删除 `_sqlx_migrations` 中 `version = 9` 的记录并启动旧二进制，且在下次正式计划升级前保持所有含 `0009` 的迁移入口处于停用状态。**禁止**在未停用全部 `0009` 迁移入口或未删齐三个索引时删除 `_sqlx_migrations` 的版本 `9` 记录（未删齐索引会导致下次升级重跑不带 `IF NOT EXISTS` 的 `0009` 时因 `42P07` 持续失败）；**禁止**用升级前整库备份回档（会丢失升级后的充值、冻结与结算分录）。
