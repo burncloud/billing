@@ -12,7 +12,7 @@ use billing_domain::{
     CurrencyFunds, ExistingHold, FundingError, FundingRow, HoldRequest, OpenHold, Opened,
     PendingHold, ReleaseRequest, SettleRequest, SpendSoFar, StorageFault, WalletSnapshot,
 };
-use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
 use kernel::ports::Clock;
 
 use crate::contract::WalletContract;
@@ -100,16 +100,18 @@ impl WalletContract for MemoryWallet<ManualClock> {
     fn deposit(&self, account: &AccountId, amount: Money) -> Result<(), WalletError<StorageFault>> {
         let mut state = self.lock();
         let key = (account.clone(), amount.currency);
+        let credit = i64::try_from(amount.minor_units)
+            .map_err(|_| WalletError::Rejected(BillingRejection::Overflow))?;
         let (available, held) = match state.balances.get(&key) {
             Some(snapshot) => {
                 let available = snapshot
                     .available
                     .minor_units
-                    .checked_add(amount.minor_units)
+                    .checked_add(credit)
                     .ok_or(WalletError::Rejected(BillingRejection::Overflow))?;
                 (available, snapshot.held.minor_units)
             }
-            None => (amount.minor_units, 0),
+            None => (credit, 0),
         };
         let already = match state.deposits.get(&key) {
             Some(value) => *value,
@@ -127,7 +129,7 @@ impl WalletContract for MemoryWallet<ManualClock> {
         state.balances.insert(
             key,
             WalletSnapshot {
-                available: Money {
+                available: SignedMoney {
                     currency: amount.currency,
                     minor_units: available,
                 },
@@ -158,7 +160,7 @@ impl WalletContract for MemoryWallet<ManualClock> {
         state.balances.insert(
             key,
             WalletSnapshot {
-                available: Money {
+                available: SignedMoney {
                     currency,
                     minor_units: 0,
                 },
@@ -209,7 +211,7 @@ impl WalletContract for MemoryWallet<ManualClock> {
         state.balances.insert(
             balance_key.clone(),
             WalletSnapshot {
-                available: Money {
+                available: SignedMoney {
                     currency: amount.currency,
                     minor_units: funded.available,
                 },
@@ -227,14 +229,14 @@ impl WalletContract for MemoryWallet<ManualClock> {
 
     fn funds(&self, currency: Currency) -> Result<CurrencyFunds, WalletError<StorageFault>> {
         let state = self.lock();
-        let mut available = 0_u64;
+        let mut available = 0_i128;
         let mut held = 0_u64;
         for ((_, row_currency), snapshot) in &state.balances {
             if *row_currency != currency {
                 continue;
             }
             available = available
-                .checked_add(snapshot.available.minor_units)
+                .checked_add(i128::from(snapshot.available.minor_units))
                 .ok_or(WalletError::Rejected(BillingRejection::Overflow))?;
             held = held
                 .checked_add(snapshot.held.minor_units)
@@ -397,7 +399,7 @@ impl<C: Clock + Sync> MemoryWallet<C> {
         &self,
         account: &AccountId,
         currency: Currency,
-    ) -> Result<Money, WalletError<StorageFault>> {
+    ) -> Result<SignedMoney, WalletError<StorageFault>> {
         let state = self.lock();
         state
             .balances
@@ -482,7 +484,7 @@ impl<C: Clock + Sync> Wallet for MemoryWallet<C> {
         &self,
         account: &AccountId,
         currency: Currency,
-    ) -> impl Future<Output = Result<Money, WalletError<Self::Error>>> + Send {
+    ) -> impl Future<Output = Result<SignedMoney, WalletError<Self::Error>>> + Send {
         std::future::ready(Self::balance_sync(self, account, currency))
     }
 

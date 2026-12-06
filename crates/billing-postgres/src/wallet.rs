@@ -7,7 +7,7 @@ use billing_domain::{
     post_hold, post_release, post_settle_priced, ExistingHold, HoldRequest, OpenHold,
     ReleaseRequest, SettleRequest, SpendSoFar, StorageFault, WalletSnapshot,
 };
-use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
 use kernel::ports::Clock;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::Row;
@@ -110,6 +110,13 @@ fn migrations() -> Vec<Migration> {
             include_str!("../migrations/0009_statement_indexes.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            10,
+            "allow_negative_available".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0010_allow_negative_available.sql").into_sql_str(),
+            false,
+        ),
     ]
 }
 
@@ -131,7 +138,7 @@ impl<C: Clock + Sync> Wallet for PostgresWallet<C> {
         &self,
         account: &AccountId,
         currency: Currency,
-    ) -> Result<Money, WalletError<Self::Error>> {
+    ) -> Result<SignedMoney, WalletError<Self::Error>> {
         let row =
             sqlx::query("SELECT available FROM balances WHERE account = $1 AND currency = $2")
                 .bind(account.0.as_str())
@@ -141,7 +148,7 @@ impl<C: Clock + Sync> Wallet for PostgresWallet<C> {
                 .map_err(storage)?;
         match row {
             None => Err(WalletError::Storage(PostgresError::MissingBalance)),
-            Some(row) => Ok(money(currency, minor_from_row(&row, "available")?)),
+            Some(row) => Ok(signed_money(currency, signed_from_row(&row, "available")?)),
         }
     }
 
@@ -405,7 +412,7 @@ async fn lock_balance(
     match row {
         None => Ok(None),
         Some(row) => Ok(Some(WalletSnapshot {
-            available: money(currency, minor_from_row(&row, "available")?),
+            available: signed_money(currency, signed_from_row(&row, "available")?),
             held: money(currency, minor_from_row(&row, "held")?),
         })),
     }
@@ -528,7 +535,7 @@ async fn write_balance(
     )
     .bind(account.0.as_str())
     .bind(currency_code(balance.available.currency))
-    .bind(to_i64(balance.available.minor_units)?)
+    .bind(balance.available.minor_units)
     .bind(to_i64(balance.held.minor_units)?)
     .execute(&mut **tx)
     .await
@@ -743,6 +750,13 @@ fn minor_from_row(
     u64::try_from(value).map_err(|_| WalletError::Storage(PostgresError::AmountOutOfRange))
 }
 
+fn signed_from_row(
+    row: &sqlx::postgres::PgRow,
+    name: &str,
+) -> Result<i64, WalletError<PostgresError>> {
+    row.try_get(name).map_err(storage)
+}
+
 fn to_i64(value: u64) -> Result<i64, WalletError<PostgresError>> {
     i64::try_from(value).map_err(|_| rejected(BillingRejection::Overflow))
 }
@@ -788,6 +802,13 @@ fn money(currency: Currency, minor_units: u64) -> Money {
     }
 }
 
+fn signed_money(currency: Currency, minor_units: i64) -> SignedMoney {
+    SignedMoney {
+        currency,
+        minor_units,
+    }
+}
+
 fn zero_spent(currency: Currency) -> SpendSoFar {
     SpendSoFar {
         settled: money(currency, 0),
@@ -807,15 +828,15 @@ mod tests {
         credit_entries, CreditId, Credited, FundingError, Opened, PendingHold, StorageFault,
     };
     use billing_memory::{run_wallet_contract, sample_basis, DriveWallet, WalletContract};
-    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
     use kernel::ports::Clock;
     use sqlx::Row;
 
     use crate::testdb::{database_url, schema_pool};
 
     use super::{
-        currency_code, entry_from_row, finish, minor_from_row, rejected, storage, to_i64,
-        PostgresError, PostgresWallet,
+        currency_code, entry_from_row, finish, minor_from_row, rejected, signed_from_row, storage,
+        to_i64, PostgresError, PostgresWallet,
     };
 
     static SEEDS: AtomicU64 = AtomicU64::new(0);
@@ -878,11 +899,11 @@ mod tests {
                 .fetch_all(&self.pool)
                 .await
                 .map_err(storage)?;
-            let mut available = 0_u64;
+            let mut available = 0_i128;
             let mut held = 0_u64;
             for row in balances {
                 available = available
-                    .checked_add(minor_from_row(&row, "available")?)
+                    .checked_add(i128::from(signed_from_row(&row, "available")?))
                     .ok_or(rejected(BillingRejection::Overflow))?;
                 held = held
                     .checked_add(minor_from_row(&row, "held")?)
@@ -929,7 +950,7 @@ mod tests {
                 accounts.push(billing_domain::AccountFunds {
                     account: AccountId(row.try_get("account").map_err(storage)?),
                     currency: super::parse_currency(&currency).map_err(WalletError::Storage)?,
-                    available: minor_from_row(&row, "available")?,
+                    available: signed_from_row(&row, "available")?,
                     held: minor_from_row(&row, "held")?,
                 });
             }
@@ -962,8 +983,9 @@ mod tests {
         let Some(row) = row else {
             return Err(WalletError::Storage(PostgresError::MissingBalance));
         };
-        let available = minor_from_row(&row, "available")?
-            .checked_add(amount.minor_units)
+        let credit = to_i64(amount.minor_units)?;
+        let available = signed_from_row(&row, "available")?
+            .checked_add(credit)
             .ok_or(rejected(BillingRejection::Overflow))?;
         let deposited = minor_from_row(&row, "deposited")?
             .checked_add(amount.minor_units)
@@ -973,7 +995,7 @@ mod tests {
         )
         .bind(account.0.as_str())
         .bind(currency_code(amount.currency))
-        .bind(to_i64(available)?)
+        .bind(available)
         .bind(to_i64(deposited)?)
         .execute(&mut **tx)
         .await
@@ -1001,7 +1023,7 @@ mod tests {
             &self,
             account: &kernel::model::AccountId,
             currency: Currency,
-        ) -> impl Future<Output = Result<Money, WalletError<Self::Error>>> + Send {
+        ) -> impl Future<Output = Result<SignedMoney, WalletError<Self::Error>>> + Send {
             std::future::ready(adapt(self.call(self.wallet.balance(account, currency))))
         }
 
@@ -1572,7 +1594,13 @@ mod tests {
         assert!(waited, "hold did not wait for the key lock");
         assert!(result.is_ok());
         let balance = store.call(store.wallet.balance(&account, Currency::Usd));
-        assert!(matches!(balance, Ok(money) if money == usd(70)));
+        assert!(matches!(
+            balance,
+            Ok(SignedMoney {
+                currency: Currency::Usd,
+                minor_units: 70
+            })
+        ));
     }
 
     #[test]

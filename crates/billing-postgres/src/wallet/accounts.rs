@@ -126,7 +126,9 @@ async fn credit_in(
     .map_err(credit_storage)?;
     let funding = match row {
         Some(row) => Some(FundingRow {
-            available: unsigned(&row, "available").map_err(FundingError::Storage)?,
+            available: row
+                .try_get::<i64, _>("available")
+                .map_err(credit_storage)?,
             deposited: unsigned(&row, "deposited").map_err(FundingError::Storage)?,
         }),
         None => None,
@@ -167,7 +169,7 @@ async fn credit_in(
     )
     .bind(account.0.as_str())
     .bind(currency_code(amount.currency))
-    .bind(signed(funded.available)?)
+    .bind(funded.available)
     .bind(signed(funded.deposited)?)
     .execute(&mut **tx)
     .await
@@ -397,6 +399,40 @@ mod tests {
                 .fetch_all(&pool)
                 .await);
             assert_eq!(rows.len(), 2);
+        });
+    }
+
+    #[test]
+    fn migration_0010_enforces_usd_overdraft_floor_and_non_negative_cny() {
+        let runtime = runtime();
+        block(&runtime, async {
+            let pool = schema_pool(&database_url()).await;
+            let old: Vec<_> = migrations().into_iter().take(9).collect();
+            ok(run_migrations(&pool, old).await);
+            assert!(execute(
+                &pool,
+                "INSERT INTO balances (account, currency, available, held, deposited) VALUES ('before', 'usd', -1, 0, 0)",
+            )
+            .await
+            .is_err());
+            ok(run_migrations(&pool, migrations()).await);
+            ok(execute(
+                &pool,
+                "INSERT INTO balances (account, currency, available, held, deposited) VALUES ('at-floor', 'usd', -5000000000, 0, 0)",
+            )
+            .await);
+            assert!(execute(
+                &pool,
+                "INSERT INTO balances (account, currency, available, held, deposited) VALUES ('past-floor', 'usd', -5000000001, 0, 0)",
+            )
+            .await
+            .is_err());
+            assert!(execute(
+                &pool,
+                "INSERT INTO balances (account, currency, available, held, deposited) VALUES ('cny-neg', 'cny', -1, 0, 0)",
+            )
+            .await
+            .is_err());
         });
     }
 

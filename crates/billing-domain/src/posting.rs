@@ -1,10 +1,12 @@
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::{Direction, Entry, EntryRef, KeyCap, LedgerAccount, PricingBasis};
-use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+use billing::model::{
+    Direction, Entry, EntryRef, KeyCap, LedgerAccount, PricingBasis, DEFAULT_USD_OVERDRAFT_LIMIT,
+};
+use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalletSnapshot {
-    pub available: Money,
+    pub available: SignedMoney,
     pub held: Money,
 }
 
@@ -94,10 +96,16 @@ pub fn post_hold(request: &HoldRequest<'_>) -> Result<Posted, WalletError<Storag
     if let Some(cap) = request.cap {
         check_cap(cap, request.spent, request.amount)?;
     }
+    if balance.available.minor_units < 0 {
+        return Err(rejected(BillingRejection::InsufficientBalance));
+    }
+    let debit = i64::try_from(request.amount.minor_units)
+        .map_err(|_| rejected(BillingRejection::InsufficientBalance))?;
     let available = balance
         .available
         .minor_units
-        .checked_sub(request.amount.minor_units)
+        .checked_sub(debit)
+        .filter(|next| *next >= 0)
         .ok_or(rejected(BillingRejection::InsufficientBalance))?;
     let held = balance
         .held
@@ -120,7 +128,8 @@ pub fn post_hold(request: &HoldRequest<'_>) -> Result<Posted, WalletError<Storag
     })
 }
 
-/// 调用方先把实际金额封顶到冻结额。超额不改小。写出的分录不带计价依据（`basis` 为 `None`）；钱包结算用 [`post_settle_priced`]。
+/// 按实际金额结算冻结；实际金额大于冻结额时从可用余额补扣，允许 USD 账户进入小额负余额（下限 `-$5.00`，即 `-5_000_000_000` 纳单位）。
+/// 写出的分录不带计价依据（`basis` 为 `None`）；钱包结算用 [`post_settle_priced`]。
 ///
 /// # Errors
 ///
@@ -128,51 +137,82 @@ pub fn post_hold(request: &HoldRequest<'_>) -> Result<Posted, WalletError<Storag
 /// 已结算时返回 `WalletError::Rejected(BillingRejection::AlreadySettled)`。
 /// 已释放时返回 `WalletError::Rejected(BillingRejection::AlreadyReleased)`。
 /// `amount.currency` 或余额币种与冻结币种不同时返回 `WalletError::Rejected(BillingRejection::CurrencyMismatch)`。
-/// `amount` 大于冻结额时返回 `WalletError::Rejected(BillingRejection::SettlementExceedsHold)`。
+/// 补扣后可用余额低于允许的负余额下限时返回 `WalletError::Rejected(BillingRejection::OverdraftLimitExceeded)`。
 /// 余额行上的冻结额小于这笔未完成冻结时返回 `WalletError::Storage(StorageFault::HeldBelowOpen)`。
-/// 退回可用余额的加法溢出时返回 `WalletError::Rejected(BillingRejection::Overflow)`。
+/// 金额超过可表示范围或加法溢出时返回 `WalletError::Rejected(BillingRejection::Overflow)`。
 pub fn post_settle(request: &SettleRequest<'_>) -> Result<Posted, WalletError<StorageFault>> {
     let open = open_hold(request.existing.as_ref())?;
     let currency = snapshot_currency(request.balance, open.amount)?;
     if request.amount.currency != currency {
         return Err(rejected(BillingRejection::CurrencyMismatch));
     }
-    if request.amount.minor_units > open.amount.minor_units {
-        return Err(rejected(BillingRejection::SettlementExceedsHold));
-    }
-    let remainder = open.amount.minor_units - request.amount.minor_units;
     let held = request
         .balance
         .held
         .minor_units
         .checked_sub(open.amount.minor_units)
         .ok_or(WalletError::Storage(StorageFault::HeldBelowOpen))?;
-    let available = request
-        .balance
-        .available
-        .minor_units
-        .checked_add(remainder)
-        .ok_or(rejected(BillingRejection::Overflow))?;
     let mut entries = Vec::new();
     let key = Some(open.key.clone());
-    push_pair(
-        &mut entries,
-        &EntryRef::Request(request.request.clone()),
-        key.clone(),
-        money(currency, request.amount.minor_units),
-        request.at,
-        LedgerAccount::Held(request.account.clone()),
-        LedgerAccount::Revenue,
-    );
-    push_pair(
-        &mut entries,
-        &EntryRef::Request(request.request.clone()),
-        key,
-        money(currency, remainder),
-        request.at,
-        LedgerAccount::Held(request.account.clone()),
-        LedgerAccount::Available(request.account.clone()),
-    );
+    let available = if request.amount.minor_units <= open.amount.minor_units {
+        let remainder = open.amount.minor_units - request.amount.minor_units;
+        let refund = i64::try_from(remainder).map_err(|_| rejected(BillingRejection::Overflow))?;
+        let available = request
+            .balance
+            .available
+            .minor_units
+            .checked_add(refund)
+            .ok_or(rejected(BillingRejection::Overflow))?;
+        push_pair(
+            &mut entries,
+            &EntryRef::Request(request.request.clone()),
+            key.clone(),
+            money(currency, request.amount.minor_units),
+            request.at,
+            LedgerAccount::Held(request.account.clone()),
+            LedgerAccount::Revenue,
+        );
+        push_pair(
+            &mut entries,
+            &EntryRef::Request(request.request.clone()),
+            key,
+            money(currency, remainder),
+            request.at,
+            LedgerAccount::Held(request.account.clone()),
+            LedgerAccount::Available(request.account.clone()),
+        );
+        available
+    } else {
+        let extra = request.amount.minor_units - open.amount.minor_units;
+        let floor = -i128::from(overdraft_limit(currency));
+        let next = i128::from(request.balance.available.minor_units) - i128::from(extra);
+        if next < floor {
+            return Err(rejected(BillingRejection::OverdraftLimitExceeded));
+        }
+        if i64::try_from(request.amount.minor_units).is_err() {
+            return Err(rejected(BillingRejection::Overflow));
+        }
+        let available = i64::try_from(next).map_err(|_| rejected(BillingRejection::Overflow))?;
+        push_pair(
+            &mut entries,
+            &EntryRef::Request(request.request.clone()),
+            key.clone(),
+            money(currency, extra),
+            request.at,
+            LedgerAccount::Available(request.account.clone()),
+            LedgerAccount::Held(request.account.clone()),
+        );
+        push_pair(
+            &mut entries,
+            &EntryRef::Request(request.request.clone()),
+            key,
+            money(currency, request.amount.minor_units),
+            request.at,
+            LedgerAccount::Held(request.account.clone()),
+            LedgerAccount::Revenue,
+        );
+        available
+    };
     Ok(Posted {
         entries,
         balance: snapshot(currency, available, held),
@@ -246,11 +286,13 @@ pub fn post_release(request: &ReleaseRequest<'_>) -> Result<Posted, WalletError<
         .minor_units
         .checked_sub(open.amount.minor_units)
         .ok_or(WalletError::Storage(StorageFault::HeldBelowOpen))?;
+    let refund = i64::try_from(open.amount.minor_units)
+        .map_err(|_| rejected(BillingRejection::Overflow))?;
     let available = request
         .balance
         .available
         .minor_units
-        .checked_add(open.amount.minor_units)
+        .checked_add(refund)
         .ok_or(rejected(BillingRejection::Overflow))?;
     let mut entries = Vec::new();
     push_pair(
@@ -344,9 +386,19 @@ pub(crate) fn push_pair(
     });
 }
 
-fn snapshot(currency: Currency, available: u64, held: u64) -> WalletSnapshot {
+const fn overdraft_limit(currency: Currency) -> u64 {
+    match currency {
+        Currency::Usd => DEFAULT_USD_OVERDRAFT_LIMIT,
+        Currency::Cny => 0,
+    }
+}
+
+fn snapshot(currency: Currency, available: i64, held: u64) -> WalletSnapshot {
     WalletSnapshot {
-        available: money(currency, available),
+        available: SignedMoney {
+            currency,
+            minor_units: available,
+        },
         held: money(currency, held),
     }
 }
@@ -401,8 +453,10 @@ mod tests {
         }
     }
     use billing::errors::{BillingRejection, WalletError};
-    use billing::model::{Direction, KeyCap, LedgerAccount, PricingBasis};
-    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+    use billing::model::{
+        Direction, KeyCap, LedgerAccount, PricingBasis, DEFAULT_USD_OVERDRAFT_LIMIT,
+    };
+    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
 
     fn ids() -> (AccountId, RequestId, KeyId) {
         (
@@ -426,9 +480,23 @@ mod tests {
         }
     }
 
-    fn snapshot(available: u64, held: u64) -> WalletSnapshot {
+    fn signed_usd(minor_units: i64) -> SignedMoney {
+        SignedMoney {
+            currency: Currency::Usd,
+            minor_units,
+        }
+    }
+
+    fn signed_cny(minor_units: i64) -> SignedMoney {
+        SignedMoney {
+            currency: Currency::Cny,
+            minor_units,
+        }
+    }
+
+    fn snapshot(available: i64, held: u64) -> WalletSnapshot {
         WalletSnapshot {
-            available: money(available),
+            available: signed_usd(available),
             held: money(held),
         }
     }
@@ -703,7 +771,7 @@ mod tests {
             &SettleRequest {
                 account: &account,
                 request: &request,
-                amount: money(41),
+                amount: money(40 + 60 + DEFAULT_USD_OVERDRAFT_LIMIT + 1),
                 at: UnixMillis(11),
                 balance: snapshot(60, 40),
                 existing: Some(ExistingHold::Open(open.clone())),
@@ -713,7 +781,7 @@ mod tests {
         assert!(matches!(
             rejected,
             Err(WalletError::Rejected(
-                BillingRejection::SettlementExceedsHold
+                BillingRejection::OverdraftLimitExceeded
             ))
         ));
         let released = post_release(&ReleaseRequest {
@@ -781,11 +849,11 @@ mod tests {
         };
         for balance in [
             WalletSnapshot {
-                available: money(60),
+                available: signed_usd(60),
                 held: cny(40),
             },
             WalletSnapshot {
-                available: cny(60),
+                available: signed_cny(60),
                 held: money(40),
             },
         ] {
@@ -811,7 +879,7 @@ mod tests {
         let too_much = post_settle(&SettleRequest {
             account: &account,
             request: &request,
-            amount: money(41),
+            amount: money(40 + 60 + DEFAULT_USD_OVERDRAFT_LIMIT + 1),
             at: UnixMillis(1),
             balance,
             existing: Some(ExistingHold::Open(OpenHold {
@@ -822,7 +890,7 @@ mod tests {
         assert!(matches!(
             too_much,
             Err(WalletError::Rejected(
-                BillingRejection::SettlementExceedsHold
+                BillingRejection::OverdraftLimitExceeded
             ))
         ));
         let foreign = post_settle(&SettleRequest {
@@ -1010,6 +1078,128 @@ mod tests {
         assert_eq!(
             validate_pricing_basis(&both),
             Err(BillingRejection::UnsupportedCurrency)
+        );
+    }
+
+    #[test]
+    fn settle_over_hold_allows_small_overdraft_and_enforces_the_floor() {
+        let (account, request, key) = ids();
+        let open = OpenHold {
+            key: key.clone(),
+            amount: money(40),
+        };
+        let settled = must(post_settle_priced(
+            &SettleRequest {
+                account: &account,
+                request: &request,
+                amount: money(110),
+                at: UnixMillis(11),
+                balance: snapshot(60, 40),
+                existing: Some(ExistingHold::Open(open.clone())),
+            },
+            &test_basis(),
+        ));
+        assert_eq!(settled.balance, snapshot(-10, 0));
+        assert_eq!(settled.entries.len(), 4);
+        assert!(matches!(
+            (
+                &settled.entries[0].account,
+                settled.entries[0].direction,
+                settled.entries[0].amount.minor_units,
+                &settled.entries[1].account,
+                settled.entries[1].direction,
+                settled.entries[1].amount.minor_units,
+            ),
+            (
+                LedgerAccount::Available(_),
+                Direction::Debit,
+                70,
+                LedgerAccount::Held(_),
+                Direction::Credit,
+                70
+            )
+        ));
+        assert!(matches!(
+            (
+                &settled.entries[2].account,
+                settled.entries[2].direction,
+                settled.entries[2].amount.minor_units,
+                &settled.entries[3].account,
+                settled.entries[3].direction,
+                settled.entries[3].amount.minor_units,
+            ),
+            (
+                LedgerAccount::Held(_),
+                Direction::Debit,
+                110,
+                LedgerAccount::Revenue,
+                Direction::Credit,
+                110
+            )
+        ));
+        assert!(settled
+            .entries
+            .iter()
+            .all(|entry| entry.basis == Some(test_basis())));
+
+        let at_floor = must(post_settle(&SettleRequest {
+            account: &account,
+            request: &request,
+            amount: money(40 + DEFAULT_USD_OVERDRAFT_LIMIT),
+            at: UnixMillis(12),
+            balance: snapshot(0, 40),
+            existing: Some(ExistingHold::Open(open.clone())),
+        }));
+        assert_eq!(at_floor.balance.available.minor_units, -5_000_000_000);
+        assert_eq!(at_floor.balance.held.minor_units, 0);
+
+        let past_floor = post_settle(&SettleRequest {
+            account: &account,
+            request: &request,
+            amount: money(40 + DEFAULT_USD_OVERDRAFT_LIMIT + 1),
+            at: UnixMillis(12),
+            balance: snapshot(0, 40),
+            existing: Some(ExistingHold::Open(open)),
+        });
+        assert_eq!(
+            past_floor,
+            Err(WalletError::Rejected(
+                BillingRejection::OverdraftLimitExceeded
+            ))
+        );
+
+        let cny_over = post_settle(&SettleRequest {
+            account: &account,
+            request: &request,
+            amount: cny(11),
+            at: UnixMillis(12),
+            balance: WalletSnapshot {
+                available: signed_cny(0),
+                held: cny(10),
+            },
+            existing: Some(ExistingHold::Open(OpenHold {
+                key: key.clone(),
+                amount: cny(10),
+            })),
+        });
+        assert_eq!(
+            cny_over,
+            Err(WalletError::Rejected(
+                BillingRejection::OverdraftLimitExceeded
+            ))
+        );
+
+        let negative_zero_hold = post_hold(&hold(
+            (&account, &request, &key),
+            0,
+            Some(snapshot(-1, 0)),
+            None,
+            None,
+            spent(0, 0),
+        ));
+        assert_eq!(
+            negative_zero_hold,
+            Err(WalletError::Rejected(BillingRejection::InsufficientBalance))
         );
     }
 }

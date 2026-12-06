@@ -1,14 +1,14 @@
 use billing::model::EntryRef;
-use kernel::model::{AccountId, CreditId, Currency, Money, RequestId, UnixMillis};
+use kernel::model::{AccountId, CreditId, Currency, Money, RequestId, SignedMoney, UnixMillis};
 use sqlx::Row;
 
-use super::{currency_code, database, money, PostgresWallet};
+use super::{currency_code, database, money, signed_money, PostgresWallet};
 use crate::PostgresError;
 
-/// 账户在一个币种下的可用金额和冻结中金额，读自 `balances` 的同一行。
+/// 账户在一个币种下的可用金额（含负余额，不截断为 0）和冻结中金额，读自 `balances` 的同一行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountBalances {
-    pub available: Money,
+    pub available: SignedMoney,
     pub held: Money,
 }
 
@@ -82,11 +82,11 @@ const CREDITS: &str = "SELECT e.id, e.at, e.reference, e.amount, TRUE AS is_cred
     AND e.direction = 'credit' AND e.currency = $2 AND e.at >= $3 AND e.at <= $4";
 
 impl<C> PostgresWallet<C> {
-    /// 只读：账户在 `currency` 下的可用与冻结中金额。
+    /// 只读：账户在 `currency` 下的真实可用金额（含负余额，不截断为 0）与冻结中金额。
     ///
     /// # Errors
     ///
-    /// 账户没有这个币种的余额行时返回 `PostgresError::MissingBalance`。数据库失败或读到负数时返回
+    /// 账户没有这个币种的余额行时返回 `PostgresError::MissingBalance`。数据库失败或冻结额为负数时返回
     /// `PostgresError::Database` 或 `PostgresError::AmountOutOfRange`。
     pub async fn account_balances(
         &self,
@@ -102,8 +102,9 @@ impl<C> PostgresWallet<C> {
         .await
         .map_err(database)?;
         let row = row.ok_or(PostgresError::MissingBalance)?;
+        let available: i64 = row.try_get("available").map_err(database)?;
         Ok(AccountBalances {
-            available: money(currency, unsigned(&row, "available")?),
+            available: signed_money(currency, available),
             held: money(currency, unsigned(&row, "held")?),
         })
     }
@@ -253,7 +254,7 @@ mod tests {
     use billing::model::{EntryRef, HoldId};
     use billing::ports::Wallet;
     use billing_memory::{sample_basis, ManualClock};
-    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
 
     use super::{AccountBalances, LedgerCursor, LedgerLine, LedgerPage, PageSize};
     use crate::testdb::{database_url, schema_pool};
@@ -282,6 +283,13 @@ mod tests {
 
     fn usd(minor_units: u64) -> Money {
         Money {
+            currency: Currency::Usd,
+            minor_units,
+        }
+    }
+
+    fn signed_usd(minor_units: i64) -> SignedMoney {
+        SignedMoney {
             currency: Currency::Usd,
             minor_units,
         }
@@ -426,14 +434,14 @@ mod tests {
             assert_eq!(
                 ok(balances(a.clone()).await),
                 AccountBalances {
-                    available: usd(1000 - 30 - 40 - 10 - 25),
+                    available: signed_usd(1000 - 30 - 40 - 10 - 25),
                     held: usd(10),
                 }
             );
             assert_eq!(
                 ok(balances(b).await),
                 AccountBalances {
-                    available: usd(500 - 7),
+                    available: signed_usd(500 - 7),
                     held: usd(0),
                 }
             );
@@ -768,6 +776,33 @@ mod tests {
             assert_eq!(after(1, u64::MAX).await, vec![credit_line(1, "c-a", 100)]);
             assert_eq!(after(1, 0).await, vec![]);
             assert_eq!(after(0, u64::MAX).await, vec![]);
+        });
+    }
+
+    #[test]
+    fn statement_reports_negative_available_and_over_hold_charge() {
+        block(async {
+            let pool = pool().await;
+            let wallet = at(&pool, 1);
+            let owner = account("neg-stmt");
+            fund(&wallet, &owner, "c-neg", 100).await;
+            spend(&at(&pool, 200), &owner, "over", 40, 150).await;
+            assert_eq!(
+                ok(wallet.account_balances(&owner, Currency::Usd).await),
+                AccountBalances {
+                    available: signed_usd(-50),
+                    held: usd(0),
+                }
+            );
+            assert_eq!(
+                ok(wallet.balance(&owner, Currency::Usd).await),
+                signed_usd(-50)
+            );
+            assert_eq!(sum(&wallet, &owner, 0, u64::MAX).await, usd(150));
+            assert_eq!(
+                all_lines(&wallet, &owner).await,
+                vec![charge(200, "over", 150), credit_line(1, "c-neg", 100)]
+            );
         });
     }
 }

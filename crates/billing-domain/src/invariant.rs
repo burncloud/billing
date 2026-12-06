@@ -7,17 +7,17 @@ use kernel::model::{AccountId, Currency, RequestId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CurrencyFunds {
     pub currency: Currency,
-    pub available: u64,
+    pub available: i128,
     pub held: u64,
     pub revenue: u64,
 }
 
-/// 钱包表里一个账户在一个币种上的一行：可用余额和冻结额。
+/// 钱包表里一个账户在一个币种上的一行：可用余额（可为负）和冻结额。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountFunds {
     pub account: AccountId,
     pub currency: Currency,
-    pub available: u64,
+    pub available: i64,
     pub held: u64,
 }
 
@@ -130,15 +130,11 @@ pub fn check_ledger(
         seen[index] = true;
         let left = row
             .available
-            .checked_add(row.held)
+            .checked_add(i128::from(row.held))
             .ok_or(InvariantViolation::Overflow {
                 currency: row.currency,
             })?;
-        let Some(right) = deposits_in(entries, row.currency)?.checked_sub(row.revenue) else {
-            return Err(InvariantViolation::NotConserved {
-                currency: row.currency,
-            });
-        };
+        let right = i128::from(deposits_in(entries, row.currency)?) - i128::from(row.revenue);
         if left != right {
             return Err(InvariantViolation::NotConserved {
                 currency: row.currency,
@@ -289,7 +285,7 @@ mod tests {
         SettleRequest, SpendSoFar, WalletSnapshot,
     };
     use billing::model::{Direction, Entry, EntryRef, LedgerAccount};
-    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
 
     fn must<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
         match result {
@@ -305,7 +301,7 @@ mod tests {
         }
     }
 
-    fn funds(currency: Currency, available: u64, held: u64, revenue: u64) -> CurrencyFunds {
+    fn funds(currency: Currency, available: i128, held: u64, revenue: u64) -> CurrencyFunds {
         CurrencyFunds {
             currency,
             available,
@@ -314,7 +310,7 @@ mod tests {
         }
     }
 
-    fn row(account: &AccountId, currency: Currency, available: u64, held: u64) -> AccountFunds {
+    fn row(account: &AccountId, currency: Currency, available: i64, held: u64) -> AccountFunds {
         AccountFunds {
             account: account.clone(),
             currency,
@@ -361,7 +357,10 @@ mod tests {
             amount: money(Currency::Usd, amount),
             at: UnixMillis(1),
             balance: Some(WalletSnapshot {
-                available: money(Currency::Usd, 100),
+                available: SignedMoney {
+                    currency: Currency::Usd,
+                    minor_units: 100,
+                },
                 held: money(Currency::Usd, 0),
             }),
             existing: None,
@@ -441,7 +440,10 @@ mod tests {
             amount: money(Currency::Cny, 30),
             at: UnixMillis(1),
             balance: Some(WalletSnapshot {
-                available: money(Currency::Cny, 100),
+                available: SignedMoney {
+                    currency: Currency::Cny,
+                    minor_units: 100,
+                },
                 held: money(Currency::Cny, 0),
             }),
             existing: None,
@@ -458,7 +460,10 @@ mod tests {
             amount: money(Currency::Usd, 40),
             at: UnixMillis(2),
             balance: Some(WalletSnapshot {
-                available: money(Currency::Usd, 100),
+                available: SignedMoney {
+                    currency: Currency::Usd,
+                    minor_units: 100,
+                },
                 held: money(Currency::Usd, 0),
             }),
             existing: None,

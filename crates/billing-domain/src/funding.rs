@@ -16,10 +16,10 @@ pub fn check_funding_currency(currency: Currency) -> Result<(), FundingRejection
     }
 }
 
-/// 一个币种的余额行里和入账有关的两列。
+/// 一个币种的余额行里和入账有关的两列。`available` 允许为负，入账直接冲抵负余额。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FundingRow {
-    pub available: u64,
+    pub available: i64,
     pub deposited: u64,
 }
 
@@ -74,9 +74,10 @@ pub fn post_credit(request: &CreditRequest<'_>) -> Result<CreditPosting, Funding
         None => {}
     }
     let row = request.row.ok_or(FundingRejection::NotOpened)?;
+    let credit = i64::try_from(request.amount.minor_units).map_err(|_| FundingRejection::Overflow)?;
     let available = row
         .available
-        .checked_add(request.amount.minor_units)
+        .checked_add(credit)
         .ok_or(FundingRejection::Overflow)?;
     let deposited = row
         .deposited
@@ -135,7 +136,7 @@ mod tests {
         CreditId(String::from(value))
     }
 
-    fn row(available: u64, deposited: u64) -> FundingRow {
+    fn row(available: i64, deposited: u64) -> FundingRow {
         FundingRow {
             available,
             deposited,
@@ -257,7 +258,7 @@ mod tests {
     #[test]
     fn overflow_on_either_column_is_rejected() {
         assert_eq!(
-            post(&id("c-3"), usd(2), Some(row(u64::MAX - 1, 0)), None),
+            post(&id("c-3"), usd(2), Some(row(i64::MAX - 1, 0)), None),
             Err(FundingRejection::Overflow)
         );
         assert_eq!(
@@ -267,7 +268,7 @@ mod tests {
         let posting = post(
             &id("c-3"),
             usd(1),
-            Some(row(u64::MAX - 1, u64::MAX - 1)),
+            Some(row(i64::MAX - 1, u64::MAX - 1)),
             None,
         );
         let Ok(CreditPosting::Apply(applied)) = posting else {
@@ -276,11 +277,35 @@ mod tests {
         assert_eq!(
             applied.row,
             FundingRow {
-                available: u64::MAX,
+                available: i64::MAX,
                 deposited: u64::MAX,
             }
         );
         assert_eq!(applied.entries.len(), 2);
+
+        let partial = post(&id("c-neg-1"), usd(200), Some(row(-500, 100)), None);
+        let Ok(CreditPosting::Apply(partial)) = partial else {
+            panic!("{partial:?}");
+        };
+        assert_eq!(
+            partial.row,
+            FundingRow {
+                available: -300,
+                deposited: 300,
+            }
+        );
+
+        let recovered = post(&id("c-neg-2"), usd(500), Some(row(-300, 300)), None);
+        let Ok(CreditPosting::Apply(recovered)) = recovered else {
+            panic!("{recovered:?}");
+        };
+        assert_eq!(
+            recovered.row,
+            FundingRow {
+                available: 200,
+                deposited: 800,
+            }
+        );
     }
 
     #[test]
