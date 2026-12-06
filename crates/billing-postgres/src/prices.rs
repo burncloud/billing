@@ -111,6 +111,19 @@ mod tests {
             ))
         }
 
+        fn assert_rejected(&self, values: &str, expected: &str) {
+            let Err(error) = self.insert(values) else {
+                panic!("expected {expected} for {values}");
+            };
+            assert_eq!(
+                error
+                    .as_database_error()
+                    .and_then(sqlx::error::DatabaseError::constraint),
+                Some(expected),
+                "{values}: {error}"
+            );
+        }
+
         fn load(&self) -> Result<billing_domain::PriceBook, PostgresError> {
             self.runtime
                 .block_on(PostgresPrices::new(self.pool.clone()).load())
@@ -197,22 +210,29 @@ mod tests {
 
     #[test]
     fn checks_reject_invalid_rows() {
+        const INPUT: &str = "model_prices_input_nanos_per_mtok_check";
+        const CACHED: &str = "model_prices_cached_input_nonnegative";
+        const OUTPUT: &str = "model_prices_output_nanos_per_mtok_check";
+        const ABOVE: &str = "model_prices_cached_not_above_input";
+        const CURRENCY: &str = "model_prices_currency_check";
+        const MODEL: &str = "model_prices_model_check";
+        const TIME: &str = "model_prices_updated_at_check";
         let store = Store::open();
-        for values in [
-            "('zero-input', 'usd', 0, 1, 1, 0)",
-            "('negative-cached', 'usd', 1, -1, 1, 0)",
-            "('zero-output', 'usd', 1, 1, 0, 0)",
-            "('negative', 'usd', -1, 1, 1, 0)",
-            "('cached-above', 'usd', 1, 2, 1, 0)",
-            "('eur', 'eur', 1, 1, 1, 0)",
-            "('cny', 'cny', 1, 1, 1, 0)",
-            "('', 'usd', 1, 1, 1, 0)",
-            "('negative-time', 'usd', 1, 1, 1, -1)",
-        ] {
-            assert!(store.insert(values).is_err(), "{values}");
-        }
+        store.assert_rejected("('zero-input', 'usd', 0, 0, 1, 0)", INPUT);
+        store.assert_rejected("('negative-cached', 'usd', 1, -1, 1, 0)", CACHED);
+        store.assert_rejected("('zero-output', 'usd', 1, 1, 0, 0)", OUTPUT);
+        store.assert_rejected("('negative-output', 'usd', 1, 1, -1, 0)", OUTPUT);
+        store.assert_rejected("('negative', 'usd', -1, -1, 1, 0)", CACHED);
+        store.assert_rejected("('cached-above', 'usd', 1, 2, 1, 0)", ABOVE);
+        store.assert_rejected("('eur', 'eur', 1, 1, 1, 0)", CURRENCY);
+        store.assert_rejected("('cny', 'cny', 1, 1, 1, 0)", CURRENCY);
+        store.assert_rejected("('', 'usd', 1, 1, 1, 0)", MODEL);
+        store.assert_rejected("('negative-time', 'usd', 1, 1, 1, -1)", TIME);
         assert!(store.insert("('ok', 'usd', 1, 1, 1, 0)").is_ok());
-        assert!(store.insert("('ok', 'usd', 2, 1, 2, 0)").is_err());
+        store.assert_rejected("('ok', 'usd', 2, 1, 2, 0)", "model_prices_pkey");
+        let drop_cached = format!("ALTER TABLE model_prices DROP CONSTRAINT {CACHED}");
+        assert!(store.exec(&drop_cached).is_ok());
+        store.assert_rejected("('negative', 'usd', -1, -1, 1, 0)", INPUT);
     }
 
     #[test]
