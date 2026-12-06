@@ -6,7 +6,6 @@ use kernel::model::{CustomerType, Money};
 use super::{currency_code, database, Tx};
 use crate::PostgresError;
 
-#[cfg(test)]
 const COLUMNS: [&str; 6] = [
     "cost_input",
     "cost_cached_input",
@@ -61,10 +60,8 @@ const fn customer_code(customer: CustomerType) -> &'static str {
     }
 }
 
-#[cfg(test)]
 pub(super) const SELECT_COLUMNS: &str = "b.channel AS basis_channel, b.model AS basis_model, b.price_version AS basis_price_version, b.customer AS basis_customer, b.at AS basis_at, b.cost_input_currency, b.cost_input, b.cost_cached_input_currency, b.cost_cached_input, b.cost_output_currency, b.cost_output, b.selling_input_currency, b.selling_input, b.selling_cached_input_currency, b.selling_cached_input, b.selling_output_currency, b.selling_output";
 
-#[cfg(test)]
 pub(super) fn basis_from_row(
     row: &sqlx::postgres::PgRow,
 ) -> Result<Option<PricingBasis>, PostgresError> {

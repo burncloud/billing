@@ -2,10 +2,18 @@
 
 mod error;
 mod prices;
+mod scanner;
 #[cfg(test)]
 mod testdb;
 mod wallet;
 
 pub use error::PostgresError;
 pub use prices::PostgresPrices;
-pub use wallet::{AccountBalances, LedgerCursor, LedgerLine, LedgerPage, PageSize, PostgresWallet};
+pub use scanner::{
+    HoldScanner, HoldUsageLookup, NoExternalUsageLookup, ResolvedHoldUsage, ScanAlert, ScanReport,
+    DEFAULT_SCAN_INTERVAL, EXPIRE_AGE_MILLIS, SETTLE_AGE_MILLIS,
+};
+pub use wallet::{
+    AccountBalances, HoldSettlementContext, LedgerCursor, LedgerLine, LedgerPage, PageSize,
+    PostgresWallet, ReleaseIfUnreadable,
+};

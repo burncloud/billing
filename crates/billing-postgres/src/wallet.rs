@@ -17,8 +17,10 @@ use crate::PostgresError;
 
 mod accounts;
 mod basis;
+mod context;
 mod statement;
 
+pub use context::{HoldSettlementContext, ReleaseIfUnreadable};
 pub use statement::{AccountBalances, LedgerCursor, LedgerLine, LedgerPage, PageSize};
 
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
@@ -115,6 +117,13 @@ fn migrations() -> Vec<Migration> {
             "allow_negative_available".into(),
             MigrationType::Simple,
             include_str!("../migrations/0010_allow_negative_available.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            11,
+            "hold_settlement_contexts".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0011_hold_settlement_contexts.sql").into_sql_str(),
             false,
         ),
     ]
