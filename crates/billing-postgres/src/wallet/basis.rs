@@ -21,8 +21,8 @@ pub(super) async fn insert_basis(
     basis: &PricingBasis,
 ) -> Result<i64, WalletError<PostgresError>> {
     validate_pricing_basis(basis).map_err(WalletError::Rejected)?;
-    let at = i64::try_from(basis.at.0)
-        .map_err(|_| WalletError::Rejected(BillingRejection::Overflow))?;
+    let at =
+        i64::try_from(basis.at.0).map_err(|_| WalletError::Rejected(BillingRejection::Overflow))?;
     let mut query = sqlx::query_scalar::<_, i64>(
         "INSERT INTO settlement_bases (channel, model, price_version, customer, at, cost_input_currency, cost_input, cost_cached_input_currency, cost_cached_input, cost_output_currency, cost_output, selling_input_currency, selling_input, selling_cached_input_currency, selling_cached_input, selling_output_currency, selling_output) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id",
     )

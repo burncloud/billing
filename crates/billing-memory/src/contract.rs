@@ -1128,11 +1128,11 @@ fn settle_rejects_basis_overflow_consistently<S: WalletContract, D: DriveWallet>
         usd(10),
         &edge,
     )));
-    let edge_ref = EntryRef::Request(edge_req);
+    let recorded = EntryRef::Request(edge_req);
     assert!(store
         .entries()
         .iter()
-        .any(|entry| entry.reference == edge_ref && entry.basis.as_ref() == Some(&edge)));
+        .any(|entry| entry.reference == recorded && entry.basis.as_ref() == Some(&edge)));
     let before = store.entries().len();
     let mutators: [fn(&mut PricingBasis); 7] = [
         |basis| basis.at = UnixMillis(PAST_I64),
