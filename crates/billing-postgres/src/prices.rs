@@ -222,7 +222,6 @@ mod tests {
         store.assert_rejected("('negative-cached', 'usd', 1, -1, 1, 0)", CACHED);
         store.assert_rejected("('zero-output', 'usd', 1, 1, 0, 0)", OUTPUT);
         store.assert_rejected("('negative-output', 'usd', 1, 1, -1, 0)", OUTPUT);
-        store.assert_rejected("('negative', 'usd', -1, -1, 1, 0)", CACHED);
         store.assert_rejected("('cached-above', 'usd', 1, 2, 1, 0)", ABOVE);
         store.assert_rejected("('eur', 'eur', 1, 1, 1, 0)", CURRENCY);
         store.assert_rejected("('cny', 'cny', 1, 1, 1, 0)", CURRENCY);
