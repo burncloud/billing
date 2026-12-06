@@ -202,6 +202,18 @@ impl<C: Clock + Sync> Wallet for PostgresWallet<C> {
             basis,
         )
         .await;
+        if matches!(
+            result,
+            Err(WalletError::Rejected(
+                BillingRejection::OverdraftLimitExceeded
+            ))
+        ) && billing_domain::validate_pricing_basis(basis).is_ok()
+        {
+            let _ = context::record_settlement_in(&mut tx, account, request, hold, amount, basis)
+                .await?;
+            tx.commit().await.map_err(storage)?;
+            return result;
+        }
         finish(tx, result).await
     }
 

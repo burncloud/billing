@@ -57,33 +57,29 @@ impl HoldUsageLookup for NoExternalUsageLookup {
     }
 }
 
-/// 单轮扫描产生的告警事件。
+/// 单轮扫描产生的告警事件：`SettleOverdraftExceeded` 补结触达透支下限，`SettleFailed` 补结失败，
+/// `LookupFailed` 外部/上下文查询失败，`ExpiredReleased` 超 24 小时读不到用量已释放，`ReleaseFailed` 释放失败。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanAlert {
-    /// 补结会超出允许的负余额下限，冻结保持未结束待充值后补结（超过 24 小时也不自动释放）。
     SettleOverdraftExceeded {
         pending: PendingHold,
         amount: Money,
         overdue_24h: bool,
     },
-    /// 补结因存储或数据异常失败，冻结保持未结束待人工或下轮重试（超过 24 小时也不自动释放）。
     SettleFailed {
         pending: PendingHold,
         amount: Money,
         detail: String,
         overdue_24h: bool,
     },
-    /// 外部用量查询出错；本次不释放冻结，留待下轮重试。
     LookupFailed {
         pending: PendingHold,
         detail: String,
     },
-    /// 创建超过 24 小时且确认仍读不到用量，已原子释放冻结并告警。
     ExpiredReleased {
         pending: PendingHold,
         released_at: UnixMillis,
     },
-    /// 超期释放执行失败，冻结仍保留待下轮重试。
     ReleaseFailed {
         pending: PendingHold,
         detail: String,
@@ -134,16 +130,18 @@ impl<'a, C, L> HoldScanner<'a, C, L> {
     }
 }
 
-impl<C: Clock, L: HoldUsageLookup> HoldScanner<'_, C, L> {
+impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
     /// 以 `now` 为当前时刻执行一轮扫描：
     /// - 创建未超过 1 小时（`age <= 1h`）：跳过；
     /// - 创建超过 1 小时（`age > 1h`）：先查用量（持久化上下文优先，其次外部查询），读得到用量即持久化并补结（即使已超过 24 小时也不自动释放）；
     /// - 创建超过 1 小时但未超过 24 小时且读不到用量：保持挂起、不动钱；
     /// - 创建超过 24 小时且仍读不到用量：原子校验无已确认金额后释放并发 `ScanAlert::ExpiredReleased`。
     ///
+    /// 单笔冻结查询或处理失败不会中止整轮扫描，避免丢失同轮已提交释放的告警。
+    ///
     /// # Errors
     ///
-    /// 无法列出未结束冻结或查询持久化上下文时返回 [`PostgresError`]。
+    /// 无法列出未结束冻结时返回 [`PostgresError`]。
     pub async fn scan_once(&self, now: UnixMillis) -> Result<ScanReport, PostgresError> {
         let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
         let holds = self
@@ -156,23 +154,29 @@ impl<C: Clock, L: HoldUsageLookup> HoldScanner<'_, C, L> {
             ..ScanReport::default()
         };
         for pending in holds {
-            self.process_hold(now, pending, &mut report).await?;
+            self.process_hold(now, pending, &mut report).await;
         }
         Ok(report)
     }
 
-    async fn process_hold(
-        &self,
-        now: UnixMillis,
-        pending: PendingHold,
-        report: &mut ScanReport,
-    ) -> Result<(), PostgresError> {
+    async fn process_hold(&self, now: UnixMillis, pending: PendingHold, report: &mut ScanReport) {
         let age = now.0.saturating_sub(pending.created_at.0);
         let overdue_24h = age > EXPIRE_AGE_MILLIS;
-        let context = self
+        let context = match self
             .wallet
             .hold_settlement_context(&pending.account, &pending.request)
-            .await?;
+            .await
+        {
+            Ok(context) => context,
+            Err(error) => {
+                report.kept_pending += 1;
+                report.alerts.push(ScanAlert::LookupFailed {
+                    pending,
+                    detail: format!("{error:?}"),
+                });
+                return;
+            }
+        };
         let settled_target = match context {
             Some(ctx) if ctx.resolved_amount.is_some() => {
                 ctx.resolved_amount.map(|amount| (amount, ctx.basis))
@@ -186,7 +190,7 @@ impl<C: Clock, L: HoldUsageLookup> HoldScanner<'_, C, L> {
                             pending,
                             detail: format!("{error:?}"),
                         });
-                        return Ok(());
+                        return;
                     }
                     Ok(None) => None,
                     Ok(Some(resolved)) => {
@@ -194,7 +198,7 @@ impl<C: Clock, L: HoldUsageLookup> HoldScanner<'_, C, L> {
                             && resolved.amount.currency == Currency::Usd
                         {
                             self.release_zero_usage(pending, report).await;
-                            return Ok(());
+                            return;
                         }
                         match self
                             .wallet
@@ -215,7 +219,7 @@ impl<C: Clock, L: HoldUsageLookup> HoldScanner<'_, C, L> {
                                 | BillingRejection::AlreadyReleased,
                             )) => {
                                 report.already_finalized += 1;
-                                return Ok(());
+                                return;
                             }
                             Err(error) => {
                                 report.kept_pending += 1;
@@ -225,7 +229,7 @@ impl<C: Clock, L: HoldUsageLookup> HoldScanner<'_, C, L> {
                                     detail: format!("{error:?}"),
                                     overdue_24h,
                                 });
-                                return Ok(());
+                                return;
                             }
                         }
                     }
@@ -236,7 +240,7 @@ impl<C: Clock, L: HoldUsageLookup> HoldScanner<'_, C, L> {
         if let Some((amount, basis)) = settled_target {
             self.settle_known(pending, amount, &basis, overdue_24h, report)
                 .await;
-            return Ok(());
+            return;
         }
 
         if overdue_24h {
@@ -244,7 +248,6 @@ impl<C: Clock, L: HoldUsageLookup> HoldScanner<'_, C, L> {
         } else {
             report.kept_pending += 1;
         }
-        Ok(())
     }
 
     async fn settle_known(
@@ -257,7 +260,13 @@ impl<C: Clock, L: HoldUsageLookup> HoldScanner<'_, C, L> {
     ) {
         match self
             .wallet
-            .settle(&pending.account, &pending.request, &pending.hold, amount, basis)
+            .settle(
+                &pending.account,
+                &pending.request,
+                &pending.hold,
+                amount,
+                basis,
+            )
             .await
         {
             Ok(()) => {
@@ -348,7 +357,7 @@ impl<C: Clock, L: HoldUsageLookup> HoldScanner<'_, C, L> {
     }
 }
 
-const fn wallet_to_postgres(error: WalletError<PostgresError>) -> PostgresError {
+fn wallet_to_postgres(error: WalletError<PostgresError>) -> PostgresError {
     match error {
         WalletError::Storage(inner) => inner,
         WalletError::Rejected(_) => PostgresError::UnknownHold,
@@ -360,6 +369,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::future::Future;
 
+    use billing::errors::{BillingRejection, WalletError};
     use billing::model::{PendingHold, PricingBasis, DEFAULT_USD_OVERDRAFT_LIMIT};
     use billing::ports::{Funding, Wallet};
     use billing_memory::{sample_basis, ManualClock};
@@ -474,9 +484,14 @@ mod tests {
             let req = RequestId(String::from("req-od"));
             let hold_id = ok(wallet.hold(&account, &req, &key, None, usd(100)).await);
             let huge = usd(100 + DEFAULT_USD_OVERDRAFT_LIMIT + 5);
-            ok(wallet
-                .record_hold_settlement(&account, &req, &hold_id, huge, &sample_basis())
-                .await);
+            assert!(matches!(
+                wallet
+                    .settle(&account, &req, &hold_id, huge, &sample_basis())
+                    .await,
+                Err(WalletError::Rejected(
+                    BillingRejection::OverdraftLimitExceeded
+                ))
+            ));
 
             let scanner = HoldScanner::new(&wallet);
             let past = ok(scanner
