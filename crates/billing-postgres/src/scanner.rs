@@ -423,10 +423,20 @@ mod tests {
         }
     }
 
-    async fn open_wallet(now: u64) -> PostgresWallet<ManualClock> {
+    async fn funded_wallet(
+        now: u64,
+        account: &str,
+        credit: u64,
+    ) -> (PostgresWallet<ManualClock>, AccountId, KeyId) {
         let pool = schema_pool(&database_url()).await;
         ok(PostgresWallet::<ManualClock>::migrate(&pool).await);
-        PostgresWallet::new(pool, ManualClock::new(UnixMillis(now)))
+        let wallet = PostgresWallet::new(pool, ManualClock::new(UnixMillis(now)));
+        let account = AccountId(String::from(account));
+        ok(wallet.open_account(&account, Currency::Usd).await);
+        ok(wallet
+            .credit(&account, &CreditId(String::from("c-1")), usd(credit))
+            .await);
+        (wallet, account, KeyId(String::from("scan-key")))
     }
 
     struct MapLookup {
@@ -452,14 +462,8 @@ mod tests {
     fn scanner_settles_readable_holds_past_one_hour_and_skips_exact_boundary() {
         block(async {
             assert_eq!(DEFAULT_SCAN_INTERVAL.as_secs(), 600);
-            let wallet = open_wallet(1_000).await;
-            let account = AccountId(String::from("scan-settle"));
-            let key = KeyId(String::from("scan-key"));
+            let (wallet, account, key) = funded_wallet(1_000, "scan-settle", 100).await;
             let req = RequestId(String::from("req-1h"));
-            ok(wallet.open_account(&account, Currency::Usd).await);
-            ok(wallet
-                .credit(&account, &CreditId(String::from("c-1")), usd(100))
-                .await);
             let hold_id = ok(wallet.hold(&account, &req, &key, None, usd(100)).await);
             ok(wallet
                 .record_hold_settlement(&account, &req, &hold_id, usd(130), &sample_basis())
@@ -469,15 +473,13 @@ mod tests {
             let at_boundary = ok(scanner
                 .scan_once(UnixMillis(1_000 + SETTLE_AGE_MILLIS))
                 .await);
-            assert_eq!(at_boundary.scanned, 0);
-            assert_eq!(at_boundary.settled, 0);
+            assert_eq!((at_boundary.scanned, at_boundary.settled), (0, 0));
 
-            let after_one_hour = ok(scanner
+            let after = ok(scanner
                 .scan_once(UnixMillis(1_000 + SETTLE_AGE_MILLIS + 1))
                 .await);
-            assert_eq!(after_one_hour.scanned, 1);
-            assert_eq!(after_one_hour.settled, 1);
-            assert!(after_one_hour.alerts.is_empty());
+            assert_eq!((after.scanned, after.settled), (1, 1));
+            assert!(after.alerts.is_empty());
             assert_eq!(
                 ok(wallet.balance(&account, Currency::Usd).await),
                 signed_usd(-30)
@@ -488,14 +490,8 @@ mod tests {
     #[test]
     fn scanner_keeps_overdrafted_settle_unfinished_past_24h_and_settles_after_credit() {
         block(async {
-            let wallet = open_wallet(1_000).await;
-            let account = AccountId(String::from("scan-overdraft"));
-            let key = KeyId(String::from("scan-key"));
+            let (wallet, account, key) = funded_wallet(1_000, "scan-overdraft", 100).await;
             let req = RequestId(String::from("req-od"));
-            ok(wallet.open_account(&account, Currency::Usd).await);
-            ok(wallet
-                .credit(&account, &CreditId(String::from("c-1")), usd(100))
-                .await);
             let hold_id = ok(wallet.hold(&account, &req, &key, None, usd(100)).await);
             let huge = usd(100 + DEFAULT_USD_OVERDRAFT_LIMIT + 5);
             ok(wallet
@@ -503,15 +499,20 @@ mod tests {
                 .await);
 
             let scanner = HoldScanner::new(&wallet);
-            let past_24h = ok(scanner
+            let past = ok(scanner
                 .scan_once(UnixMillis(1_000 + EXPIRE_AGE_MILLIS + 10))
                 .await);
-            assert_eq!(past_24h.scanned, 1);
-            assert_eq!(past_24h.settled, 0);
-            assert_eq!(past_24h.released_expired, 0);
-            assert_eq!(past_24h.kept_pending, 1);
+            assert_eq!(
+                (
+                    past.scanned,
+                    past.settled,
+                    past.released_expired,
+                    past.kept_pending
+                ),
+                (1, 0, 0, 1)
+            );
             assert!(matches!(
-                past_24h.alerts.as_slice(),
+                past.alerts.as_slice(),
                 [ScanAlert::SettleOverdraftExceeded {
                     amount,
                     overdue_24h: true,
@@ -538,14 +539,8 @@ mod tests {
     #[test]
     fn scanner_keeps_unreadable_until_24h_then_releases_and_alerts() {
         block(async {
-            let wallet = open_wallet(2_000).await;
-            let account = AccountId(String::from("scan-expire"));
-            let key = KeyId(String::from("scan-key"));
+            let (wallet, account, key) = funded_wallet(2_000, "scan-expire", 80).await;
             let req = RequestId(String::from("req-unreadable"));
-            ok(wallet.open_account(&account, Currency::Usd).await);
-            ok(wallet
-                .credit(&account, &CreditId(String::from("c-1")), usd(80))
-                .await);
             let hold_id = ok(wallet.hold(&account, &req, &key, None, usd(50)).await);
             ok(wallet
                 .save_hold_basis(&account, &req, &hold_id, &sample_basis())
@@ -555,9 +550,10 @@ mod tests {
             let mid = ok(scanner
                 .scan_once(UnixMillis(2_000 + EXPIRE_AGE_MILLIS))
                 .await);
-            assert_eq!(mid.scanned, 1);
-            assert_eq!(mid.kept_pending, 1);
-            assert_eq!(mid.released_expired, 0);
+            assert_eq!(
+                (mid.scanned, mid.kept_pending, mid.released_expired),
+                (1, 1, 0)
+            );
             assert!(mid.alerts.is_empty());
             assert_eq!(
                 ok(wallet.balance(&account, Currency::Usd).await),
@@ -566,8 +562,7 @@ mod tests {
 
             let expired_at = UnixMillis(2_000 + EXPIRE_AGE_MILLIS + 1);
             let expired = ok(scanner.scan_once(expired_at).await);
-            assert_eq!(expired.scanned, 1);
-            assert_eq!(expired.released_expired, 1);
+            assert_eq!((expired.scanned, expired.released_expired), (1, 1));
             assert!(matches!(
                 expired.alerts.as_slice(),
                 [ScanAlert::ExpiredReleased { released_at, .. }] if *released_at == expired_at
@@ -582,54 +577,46 @@ mod tests {
     #[test]
     fn scanner_checks_external_lookup_before_24h_release_and_never_releases_on_lookup_error() {
         block(async {
-            let wallet = open_wallet(3_000).await;
-            let account = AccountId(String::from("scan-lookup"));
-            let key = KeyId(String::from("scan-key"));
-            let req_recovered = RequestId(String::from("req-recovered"));
-            let req_zero = RequestId(String::from("req-zero"));
-            let req_err = RequestId(String::from("req-err"));
-            ok(wallet.open_account(&account, Currency::Usd).await);
+            let (wallet, account, key) = funded_wallet(3_000, "scan-lookup", 300).await;
+            let r1 = RequestId(String::from("req-recovered"));
+            let r2 = RequestId(String::from("req-zero"));
+            let r3 = RequestId(String::from("req-err"));
+            let h1 = ok(wallet.hold(&account, &r1, &key, None, usd(50)).await);
+            let h2 = ok(wallet.hold(&account, &r2, &key, None, usd(40)).await);
+            let h3 = ok(wallet.hold(&account, &r3, &key, None, usd(30)).await);
             ok(wallet
-                .credit(&account, &CreditId(String::from("c-1")), usd(300))
-                .await);
-            let h1 = ok(wallet.hold(&account, &req_recovered, &key, None, usd(50)).await);
-            let h2 = ok(wallet.hold(&account, &req_zero, &key, None, usd(40)).await);
-            let h3 = ok(wallet.hold(&account, &req_err, &key, None, usd(30)).await);
-            ok(wallet
-                .save_hold_basis(&account, &req_recovered, &h1, &sample_basis())
+                .save_hold_basis(&account, &r1, &h1, &sample_basis())
                 .await);
             ok(wallet
-                .save_hold_basis(&account, &req_zero, &h2, &sample_basis())
+                .save_hold_basis(&account, &r2, &h2, &sample_basis())
                 .await);
             ok(wallet
-                .save_hold_basis(&account, &req_err, &h3, &sample_basis())
+                .save_hold_basis(&account, &r3, &h3, &sample_basis())
                 .await);
 
-            let mut outcomes = BTreeMap::new();
-            outcomes.insert(
-                String::from("req-recovered"),
-                Ok(Some(ResolvedHoldUsage {
-                    amount: usd(70),
-                    basis: sample_basis(),
-                })),
-            );
-            outcomes.insert(
-                String::from("req-zero"),
-                Ok(Some(ResolvedHoldUsage {
-                    amount: usd(0),
-                    basis: sample_basis(),
-                })),
-            );
-            outcomes.insert(String::from("req-err"), Err("upstream timeout"));
+            let resolved = |minor| ResolvedHoldUsage {
+                amount: usd(minor),
+                basis: sample_basis(),
+            };
+            let outcomes = BTreeMap::from([
+                (String::from("req-recovered"), Ok(Some(resolved(70)))),
+                (String::from("req-zero"), Ok(Some(resolved(0)))),
+                (String::from("req-err"), Err("upstream timeout")),
+            ]);
             let scanner = HoldScanner::with_lookup(&wallet, MapLookup { outcomes });
             let report = ok(scanner
                 .scan_once(UnixMillis(3_000 + EXPIRE_AGE_MILLIS + 50))
                 .await);
-            assert_eq!(report.scanned, 3);
-            assert_eq!(report.settled, 1);
-            assert_eq!(report.released_zero_usage, 1);
-            assert_eq!(report.released_expired, 0);
-            assert_eq!(report.kept_pending, 1);
+            assert_eq!(
+                (
+                    report.scanned,
+                    report.settled,
+                    report.released_zero_usage,
+                    report.released_expired,
+                    report.kept_pending,
+                ),
+                (3, 1, 1, 0, 1)
+            );
             assert!(matches!(
                 report.alerts.as_slice(),
                 [ScanAlert::LookupFailed { .. }]
@@ -638,36 +625,30 @@ mod tests {
                 ok(wallet.balance(&account, Currency::Usd).await),
                 signed_usd(200)
             );
-            assert_eq!(ok(wallet.held(&account, &req_err).await), usd(30));
+            assert_eq!(ok(wallet.held(&account, &r3).await), usd(30));
         });
     }
 
     #[test]
     fn release_if_unreadable_refuses_when_amount_was_recorded_or_hold_already_closed() {
         block(async {
-            let wallet = open_wallet(4_000).await;
-            let account = AccountId(String::from("scan-race"));
-            let key = KeyId(String::from("scan-key"));
-            let req_resolved = RequestId(String::from("req-resolved"));
-            let req_closed = RequestId(String::from("req-closed"));
-            ok(wallet.open_account(&account, Currency::Usd).await);
+            let (wallet, account, key) = funded_wallet(4_000, "scan-race", 200).await;
+            let r1 = RequestId(String::from("req-resolved"));
+            let r2 = RequestId(String::from("req-closed"));
+            let h1 = ok(wallet.hold(&account, &r1, &key, None, usd(50)).await);
+            let h2 = ok(wallet.hold(&account, &r2, &key, None, usd(50)).await);
             ok(wallet
-                .credit(&account, &CreditId(String::from("c-1")), usd(200))
-                .await);
-            let h1 = ok(wallet.hold(&account, &req_resolved, &key, None, usd(50)).await);
-            let h2 = ok(wallet.hold(&account, &req_closed, &key, None, usd(50)).await);
-            ok(wallet
-                .record_hold_settlement(&account, &req_resolved, &h1, usd(60), &sample_basis())
+                .record_hold_settlement(&account, &r1, &h1, usd(60), &sample_basis())
                 .await);
             assert_eq!(
-                ok(wallet.release_if_unreadable(&account, &req_resolved, &h1).await),
+                ok(wallet.release_if_unreadable(&account, &r1, &h1).await),
                 ReleaseIfUnreadable::AlreadyResolved
             );
             ok(wallet
-                .settle(&account, &req_closed, &h2, usd(50), &sample_basis())
+                .settle(&account, &r2, &h2, usd(50), &sample_basis())
                 .await);
             assert_eq!(
-                ok(wallet.release_if_unreadable(&account, &req_closed, &h2).await),
+                ok(wallet.release_if_unreadable(&account, &r2, &h2).await),
                 ReleaseIfUnreadable::AlreadyFinalized
             );
         });
