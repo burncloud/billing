@@ -116,6 +116,7 @@ where
     settle_rejects_basis_overflow_consistently(&new_store(), drive);
     over_hold_settlement_allows_small_overdraft_and_recovers_after_credit(&new_store(), drive);
     overdraft_limit_exceeded_keeps_hold_open_until_credit(&new_store(), drive);
+    over_hold_settlement_counts_toward_key_spent_and_blocks_next_cap_hold(&new_store(), drive);
 }
 
 fn missing_row_is_not_created<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
@@ -1364,6 +1365,58 @@ fn overdraft_limit_exceeded_keeps_hold_open_until_credit<S: WalletContract, D: D
     )));
     assert_eq!(available(store, drive, &account), -5_000_000_000);
     assert!(request_held_flat(&store.entries(), &account, &request).is_ok());
+    assert_books(store);
+}
+
+fn over_hold_settlement_counts_toward_key_spent_and_blocks_next_cap_hold<
+    S: WalletContract,
+    D: DriveWallet,
+>(
+    store: &S,
+    drive: &D,
+) {
+    let account = AccountId(String::from("overdraft-keycap"));
+    let key = KeyId(String::from("overdraft-keycap-key"));
+    let first = RequestId(String::from("overdraft-keycap-1"));
+    let second = RequestId(String::from("overdraft-keycap-2"));
+    must(store.deposit(&account, usd(1_000)));
+    let cap = KeyCap {
+        since: UnixMillis(0),
+        limit: usd(100),
+    };
+    let hold_id = must(drive.run(Wallet::hold(
+        store,
+        &account,
+        &first,
+        &key,
+        Some(cap),
+        usd(50),
+    )));
+    must(drive.run(Wallet::settle(
+        store,
+        &account,
+        &first,
+        &hold_id,
+        usd(150),
+        &sample_basis(),
+    )));
+    assert_eq!(available(store, drive, &account), 850);
+    assert_eq!(
+        must(drive.run(Wallet::spent(store, &key, Currency::Usd, UnixMillis(0)))),
+        usd(150)
+    );
+    let blocked = drive.run(Wallet::hold(
+        store,
+        &account,
+        &second,
+        &key,
+        Some(cap),
+        usd(1),
+    ));
+    assert!(matches!(
+        blocked,
+        Err(WalletError::Rejected(BillingRejection::LimitExceeded))
+    ));
     assert_books(store);
 }
 

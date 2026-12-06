@@ -129,6 +129,7 @@ pub fn post_hold(request: &HoldRequest<'_>) -> Result<Posted, WalletError<Storag
 }
 
 /// 按实际金额结算冻结；实际金额大于冻结额时从可用余额补扣，允许 USD 账户进入小额负余额（下限 `-$5.00`，即 `-5_000_000_000` 纳单位）。
+/// 依 `next` `0.10.0` 的 `Wallet::settle` 契约，实际用量已发生，`settle` 不因密钥 `KeyCap` 拒结或封顶，而是将完整实际金额记入 `Revenue` 分录计入 `Wallet::spent`，超过 `KeyCap` 后由后续 `Wallet::hold` 返回 `LimitExceeded` 阻断。
 /// 写出的分录不带计价依据（`basis` 为 `None`）；钱包结算用 [`post_settle_priced`]。
 ///
 /// # Errors
@@ -183,14 +184,14 @@ pub fn post_settle(request: &SettleRequest<'_>) -> Result<Posted, WalletError<St
         );
         available
     } else {
+        if i64::try_from(request.amount.minor_units).is_err() {
+            return Err(rejected(BillingRejection::Overflow));
+        }
         let extra = request.amount.minor_units - open.amount.minor_units;
         let floor = -i128::from(overdraft_limit(currency));
         let next = i128::from(request.balance.available.minor_units) - i128::from(extra);
         if next < floor {
             return Err(rejected(BillingRejection::OverdraftLimitExceeded));
-        }
-        if i64::try_from(request.amount.minor_units).is_err() {
-            return Err(rejected(BillingRejection::Overflow));
         }
         let available = i64::try_from(next).map_err(|_| rejected(BillingRejection::Overflow))?;
         push_pair(
