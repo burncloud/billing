@@ -190,7 +190,7 @@ impl<C: Clock> PostgresWallet<C> {
 }
 async fn fetch_context<'e, E: sqlx::PgExecutor<'e>>(
     exec: E,
-    sql: &str,
+    sql: &'static str,
     account: &AccountId,
     request: &RequestId,
 ) -> Result<Option<HoldSettlementContext>, PostgresError> {
