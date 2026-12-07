@@ -344,7 +344,6 @@ fn wallet_to_postgres(error: WalletError<PostgresError>) -> PostgresError {
         WalletError::Rejected(_) => PostgresError::UnknownHold,
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -403,7 +402,7 @@ mod tests {
             basis: sample_basis(),
         }
     }
-    fn assert_unknown(res: Result<(), WalletError<PostgresError>>) {
+    fn assert_unknown(res: &Result<(), WalletError<PostgresError>>) {
         assert!(matches!(
             res,
             Err(WalletError::Storage(PostgresError::UnknownEntry))
@@ -424,7 +423,11 @@ mod tests {
     }
     const fn counts(rep: &ScanReport) -> [usize; 5] {
         let (sc, st) = (rep.scanned, rep.settled);
-        let (zu, ex, kp) = (rep.released_zero_usage, rep.released_expired, rep.kept_pending);
+        let (zu, ex, kp) = (
+            rep.released_zero_usage,
+            rep.released_expired,
+            rep.kept_pending,
+        );
         [sc, st, zu, ex, kp]
     }
     async fn scan<L: HoldUsageLookup>(sc: &HoldScanner<'_, ManualClock, L>, at: u64) -> ScanReport {
@@ -494,7 +497,8 @@ mod tests {
             let at = scan(&sc, 1_000 + SETTLE_AGE_MILLIS).await;
             assert_eq!((at.scanned, at.settled), (0, 0));
             let after = scan(&sc, 1_000 + SETTLE_AGE_MILLIS + 1).await;
-            assert_eq!((counts(&after), after.alerts), ([1, 1, 0, 0, 0], Vec::new()));
+            assert_eq!(counts(&after), [1, 1, 0, 0, 0]);
+            assert_eq!(after.alerts, Vec::new());
             assert_eq!(bal(&wl, &ac).await, signed_usd(-30));
             let (w2, a2, k2) = funded_wallet(2_000, "scan-expire", 80).await;
             let _ = open_saved(&w2, &a2, &k2, "req-unreadable", 50).await;
@@ -524,12 +528,14 @@ mod tests {
             let huge = usd(100 + DEFAULT_USD_OVERDRAFT_LIMIT + 5);
             assert!(matches!(
                 wl.settle(&ac, &rq, &hd, huge, &bb).await,
-                Err(WalletError::Rejected(BillingRejection::OverdraftLimitExceeded))
+                Err(WalletError::Rejected(
+                    BillingRejection::OverdraftLimitExceeded
+                ))
             ));
             let stored = ok(wl.hold_settlement_context(&ac, &rq).await);
             assert_eq!(stored.as_ref().map(|c| &c.basis), Some(&bb));
             let higher = usd(huge.minor_units + 1);
-            assert_unknown(wl.settle(&ac, &rq, &hd, higher, &bb).await);
+            assert_unknown(&wl.settle(&ac, &rq, &hd, higher, &bb).await);
             let sc = HoldScanner::new(&wl);
             let past = scan(&sc, 1_000 + EXPIRE_AGE_MILLIS + 10).await;
             assert_eq!(counts(&past), [1, 0, 0, 0, 1]);
@@ -577,8 +583,8 @@ mod tests {
                 .await);
             let r_res = ok(wc.release_if_unreadable(&a2, &r1, &h1).await);
             assert_eq!(r_res, ReleaseIfUnreadable::AlreadyResolved);
-            assert_unknown(wc.settle(&a2, &r1, &h1, usd(60), &ba).await);
-            assert_unknown(wc.settle(&a2, &r1, &h1, usd(100), &bb).await);
+            assert_unknown(&wc.settle(&a2, &r1, &h1, usd(60), &ba).await);
+            assert_unknown(&wc.settle(&a2, &r1, &h1, usd(100), &bb).await);
             assert_eq!(ok(wc.held(&a2, &r1).await), usd(50));
             ok(wc.settle(&a2, &r1, &h1, usd(100), &ba).await);
             ok(wc.settle(&a2, &r2, &h2, usd(50), &ba).await);
@@ -602,15 +608,16 @@ mod tests {
                 release: Arc::clone(&release),
                 amount: usd(100),
             };
-            let pos = tokio::spawn(async move {
-                HoldScanner::with_lookup(&w_pos, lk).scan_once(now).await
-            });
+            let pos =
+                tokio::spawn(
+                    async move { HoldScanner::with_lookup(&w_pos, lk).scan_once(now).await },
+                );
             while !entered.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let none_rep = scan(&HoldScanner::new(&wl), now.0).await;
             assert_eq!(counts(&none_rep), [1, 0, 0, 0, 1]);
-            assert!(none_rep.alerts.is_empty());
+            assert_eq!(none_rep.alerts, Vec::new());
             assert_eq!(ok(wl.held(&ac, &rq).await), usd(50));
             release.store(true, Ordering::SeqCst);
             let pos_rep = ok(ok(pos.await));

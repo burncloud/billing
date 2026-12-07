@@ -31,7 +31,6 @@ pub enum ReleaseIfUnreadable {
 const SELECT_CONTEXT_SQL: &str = "SELECT c.basis_id, c.resolved_currency, c.resolved_amount, b.channel AS basis_channel, b.model AS basis_model, b.price_version AS basis_price_version, b.customer AS basis_customer, b.at AS basis_at, b.cost_input_currency, b.cost_input, b.cost_cached_input_currency, b.cost_cached_input, b.cost_output_currency, b.cost_output, b.selling_input_currency, b.selling_input, b.selling_cached_input_currency, b.selling_cached_input, b.selling_output_currency, b.selling_output FROM hold_settlement_contexts c JOIN settlement_bases b ON b.id = c.basis_id WHERE c.account = $1 AND c.request = $2";
 const LOCK_CONTEXT_SQL: &str = "SELECT c.basis_id, c.resolved_currency, c.resolved_amount, b.channel AS basis_channel, b.model AS basis_model, b.price_version AS basis_price_version, b.customer AS basis_customer, b.at AS basis_at, b.cost_input_currency, b.cost_input, b.cost_cached_input_currency, b.cost_cached_input, b.cost_output_currency, b.cost_output, b.selling_input_currency, b.selling_input, b.selling_cached_input_currency, b.selling_cached_input, b.selling_output_currency, b.selling_output FROM hold_settlement_contexts c JOIN settlement_bases b ON b.id = c.basis_id WHERE c.account = $1 AND c.request = $2 FOR UPDATE OF c";
 const TRY_SCAN_LOCK_SQL: &str = "SELECT k, pg_try_advisory_lock(k) FROM (SELECT hashtextextended(current_schema() || ':' || $1, 7919) AS k) s";
-
 pub(crate) struct HoldScanGuard {
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
     key: i64,
@@ -213,11 +212,7 @@ pub(super) async fn record_settlement_in(
         } else {
             "UPDATE hold_settlement_contexts SET resolved_currency = $3, resolved_amount = $4, basis_id = $5 WHERE account = $1 AND request = $2"
         };
-        let mut query = sqlx::query(sql)
-            .bind(ac)
-            .bind(rq)
-            .bind(cc)
-            .bind(minor);
+        let mut query = sqlx::query(sql).bind(ac).bind(rq).bind(cc).bind(minor);
         if ctx.basis != *basis {
             query = query.bind(insert_basis(tx, basis).await?);
         }
