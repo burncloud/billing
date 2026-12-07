@@ -17,8 +17,11 @@ use crate::PostgresError;
 
 mod accounts;
 mod basis;
+mod context;
 mod statement;
 
+pub(crate) use context::HoldScanGuard;
+pub use context::{HoldSettlementContext, ReleaseIfUnreadable};
 pub use statement::{AccountBalances, LedgerCursor, LedgerLine, LedgerPage, PageSize};
 
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
@@ -117,6 +120,13 @@ fn migrations() -> Vec<Migration> {
             include_str!("../migrations/0010_allow_negative_available.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            11,
+            "hold_settlement_contexts".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0011_hold_settlement_contexts.sql").into_sql_str(),
+            false,
+        ),
     ]
 }
 
@@ -193,7 +203,7 @@ impl<C: Clock + Sync> Wallet for PostgresWallet<C> {
             basis,
         )
         .await;
-        finish(tx, result).await
+        context::finish_settle(tx, result, (account, request, hold), amount, basis).await
     }
 
     async fn release(
@@ -305,7 +315,7 @@ async fn hold_in(
     Ok(hold_id)
 }
 
-async fn settle_in(
+pub(super) async fn settle_in(
     tx: &mut Tx<'_>,
     now: UnixMillis,
     account: &AccountId,
@@ -322,6 +332,13 @@ async fn settle_in(
         return Err(reject_closed(None));
     };
     let currency = open_currency(&existing, &stored, hold)?;
+    if let Some(ctx) = context::lock_context(tx, account, request).await? {
+        if let Some(resolved) = ctx.resolved_amount {
+            if resolved != amount || ctx.basis != *basis {
+                return Err(WalletError::Storage(PostgresError::UnknownEntry));
+            }
+        }
+    }
     let Some(balance) = lock_balance(tx, account, currency).await? else {
         return Err(WalletError::Storage(PostgresError::MissingBalance));
     };
