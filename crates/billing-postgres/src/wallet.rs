@@ -348,6 +348,13 @@ async fn settle_in(
         return Err(reject_closed(None));
     };
     let currency = open_currency(&existing, &stored, hold)?;
+    if let Some(ctx) = context::lock_context(tx, account, request).await? {
+        if let Some(resolved) = ctx.resolved_amount {
+            if resolved != amount || ctx.basis != *basis {
+                return Err(WalletError::Storage(PostgresError::UnknownEntry));
+            }
+        }
+    }
     let Some(balance) = lock_balance(tx, account, currency).await? else {
         return Err(WalletError::Storage(PostgresError::MissingBalance));
     };
