@@ -117,7 +117,7 @@ async fn credit_in(
     amount: Money,
 ) -> Result<Credited, FundingError<PostgresError>> {
     let row = sqlx::query(
-        "SELECT available, deposited FROM balances WHERE account = $1 AND currency = $2 FOR UPDATE",
+        "SELECT available, held, deposited FROM balances WHERE account = $1 AND currency = $2 FOR UPDATE",
     )
     .bind(account.0.as_str())
     .bind(currency_code(amount.currency))
@@ -126,7 +126,8 @@ async fn credit_in(
     .map_err(credit_storage)?;
     let funding = match row {
         Some(row) => Some(FundingRow {
-            available: unsigned(&row, "available").map_err(FundingError::Storage)?,
+            available: row.try_get::<i64, _>("available").map_err(credit_storage)?,
+            held: unsigned(&row, "held").map_err(FundingError::Storage)?,
             deposited: unsigned(&row, "deposited").map_err(FundingError::Storage)?,
         }),
         None => None,
@@ -167,7 +168,7 @@ async fn credit_in(
     )
     .bind(account.0.as_str())
     .bind(currency_code(amount.currency))
-    .bind(signed(funded.available)?)
+    .bind(funded.available)
     .bind(signed(funded.deposited)?)
     .execute(&mut **tx)
     .await
@@ -217,7 +218,7 @@ mod tests {
     use billing::ports::Wallet;
     use billing_domain::{CreditId, Credited, FundingError, FundingRejection, Opened};
     use billing_memory::ManualClock;
-    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
     use sqlx::Row;
 
     use super::super::{migrations, run_migrations};
@@ -397,6 +398,40 @@ mod tests {
                 .fetch_all(&pool)
                 .await);
             assert_eq!(rows.len(), 2);
+        });
+    }
+
+    #[test]
+    fn migration_0010_enforces_usd_overdraft_floor_and_non_negative_cny() {
+        let runtime = runtime();
+        block(&runtime, async {
+            let pool = schema_pool(&database_url()).await;
+            let old: Vec<_> = migrations().into_iter().take(9).collect();
+            ok(run_migrations(&pool, old).await);
+            assert!(execute(
+                &pool,
+                "INSERT INTO balances (account, currency, available, held, deposited) VALUES ('before', 'usd', -1, 0, 0)",
+            )
+            .await
+            .is_err());
+            ok(run_migrations(&pool, migrations()).await);
+            ok(execute(
+                &pool,
+                "INSERT INTO balances (account, currency, available, held, deposited) VALUES ('at-floor', 'usd', -5000000000, 0, 0)",
+            )
+            .await);
+            assert!(execute(
+                &pool,
+                "INSERT INTO balances (account, currency, available, held, deposited) VALUES ('past-floor', 'usd', -5000000001, 0, 0)",
+            )
+            .await
+            .is_err());
+            assert!(execute(
+                &pool,
+                "INSERT INTO balances (account, currency, available, held, deposited) VALUES ('cny-neg', 'cny', -1, 0, 0)",
+            )
+            .await
+            .is_err());
         });
     }
 
@@ -849,7 +884,13 @@ mod tests {
                 wallet.held(&account, &fresh).await,
                 Err(WalletError::Rejected(BillingRejection::HoldNotFound))
             ));
-            assert_eq!(ok(wallet.balance(&account, Currency::Usd).await), usd(6));
+            assert_eq!(
+                ok(wallet.balance(&account, Currency::Usd).await),
+                SignedMoney {
+                    currency: Currency::Usd,
+                    minor_units: 6,
+                }
+            );
             let count: i64 = ok(sqlx::query_scalar("SELECT COUNT(*) FROM credits")
                 .fetch_one(&wallet.pool)
                 .await);
