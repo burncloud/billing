@@ -19,6 +19,10 @@ fn next_schema() -> String {
 }
 
 pub(crate) async fn schema_pool(url: &str) -> sqlx::PgPool {
+    schema_pool_with(url, 8).await
+}
+
+pub(crate) async fn schema_pool_with(url: &str, max_connections: u32) -> sqlx::PgPool {
     let schema = next_schema();
     let admin = match sqlx::PgPool::connect(url).await {
         Ok(pool) => pool,
@@ -32,7 +36,7 @@ pub(crate) async fn schema_pool(url: &str) -> sqlx::PgPool {
     }
     admin.close().await;
     match PgPoolOptions::new()
-        .max_connections(8)
+        .max_connections(max_connections)
         .after_connect(move |conn, _meta| {
             let schema_name = schema.clone();
             Box::pin(async move {

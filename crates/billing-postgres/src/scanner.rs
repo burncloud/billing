@@ -8,6 +8,7 @@ use billing::ports::Wallet;
 use kernel::model::{Currency, Money, UnixMillis};
 use kernel::ports::Clock;
 
+use crate::wallet::HoldScanGuard;
 use crate::{PostgresError, PostgresWallet, ReleaseIfUnreadable};
 
 /// 默认定时扫描间隔：每 10 分钟扫描一次未结束冻结。
@@ -104,10 +105,7 @@ impl<'a, C> HoldScanner<'a, C, NoExternalUsageLookup> {
     /// 使用仅依赖数据库持久化上下文的默认查询器构造扫描器。
     #[must_use]
     pub const fn new(wallet: &'a PostgresWallet<C>) -> Self {
-        Self {
-            wallet,
-            lookup: NoExternalUsageLookup,
-        }
+        Self::with_lookup(wallet, NoExternalUsageLookup)
     }
 }
 impl<'a, C, L> HoldScanner<'a, C, L> {
@@ -144,24 +142,24 @@ enum LookupStep {
     Unreadable,
     Done,
 }
+fn fail_lookup(report: &mut ScanReport, pending: &PendingHold, error: impl Debug) -> LookupStep {
+    push_lookup_err(report, pending.clone(), error);
+    LookupStep::Done
+}
 impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
-    /// 以 `now` 为当前时刻执行一轮扫描：
-    /// - 创建未超过 1 小时（`age <= 1h`）：跳过；
-    /// - 创建超过 1 小时（`age > 1h`）：先查用量（持久化上下文优先，其次外部查询），读得到用量即持久化并补结（即使已超过 24 小时也不自动释放）；
-    /// - 创建超过 1 小时但未超过 24 小时且读不到用量：保持挂起、不动钱；
-    /// - 创建超过 24 小时且仍读不到用量：原子校验无已确认金额后释放并发 `ScanAlert::ExpiredReleased`。
-    ///
-    /// 单笔冻结查询或处理失败不会中止整轮扫描；每笔并发扫描占用 1 条会话锁连接，连接池至少需配置 2 条连接。
+    /// 以 `now` 执行一轮扫描：未超 1 小时跳过；超 1 小时有确认或可读用量即持久化并补结（超 24 小时亦不自动释放）；
+    /// 1～24 小时读不到保持挂起；超 24 小时仍读不到则原子释放并发 `ScanAlert::ExpiredReleased`。
+    /// 单笔失败不中止整轮；每笔冻结复用同一条会话锁连接完成读写与补结/释放，不额外占池连接。
     ///
     /// # Errors
     /// 无法列出未结束冻结时返回 [`PostgresError`]。
     pub async fn scan_once(&self, now: UnixMillis) -> Result<ScanReport, PostgresError> {
         let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
-        let holds = self
-            .wallet
-            .open_holds_created_before(cutoff)
-            .await
-            .map_err(wallet_to_postgres)?;
+        let holds = match self.wallet.open_holds_created_before(cutoff).await {
+            Ok(holds) => holds,
+            Err(WalletError::Storage(inner)) => return Err(inner),
+            Err(WalletError::Rejected(_)) => return Err(PostgresError::UnknownHold),
+        };
         let mut report = ScanReport {
             scanned: holds.len(),
             ..ScanReport::default()
@@ -172,7 +170,7 @@ impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
         Ok(report)
     }
     async fn process_hold(&self, now: UnixMillis, pending: PendingHold, report: &mut ScanReport) {
-        let guard = match self
+        let mut guard = match self
             .wallet
             .try_lock_hold_scan(&pending.account, &pending.request)
             .await
@@ -187,44 +185,47 @@ impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
                 return;
             }
         };
-        self.process_locked_hold(now, pending, report).await;
-        guard.unlock().await;
-    }
-    async fn process_locked_hold(
-        &self,
-        now: UnixMillis,
-        pending: PendingHold,
-        report: &mut ScanReport,
-    ) {
         let overdue_24h = now.0.saturating_sub(pending.created_at.0) > EXPIRE_AGE_MILLIS;
-        match self.resolve_step(&pending, overdue_24h, report).await {
+        match self
+            .resolve_step(&mut guard, &pending, overdue_24h, report)
+            .await
+        {
             LookupStep::Done => {}
             LookupStep::Settle(amount, basis) => {
-                self.settle_known(pending, amount, &basis, overdue_24h, report)
-                    .await;
+                match guard.settle(self.wallet, &pending, amount, &basis).await {
+                    Ok(()) => report.settled += 1,
+                    Err(WalletError::Rejected(
+                        BillingRejection::AlreadySettled | BillingRejection::AlreadyReleased,
+                    )) => report.already_finalized += 1,
+                    Err(WalletError::Rejected(BillingRejection::OverdraftLimitExceeded)) => {
+                        report.kept_pending += 1;
+                        report.alerts.push(ScanAlert::SettleOverdraftExceeded {
+                            pending,
+                            amount,
+                            overdue_24h,
+                        });
+                    }
+                    Err(error) => push_settle_err(report, pending, amount, overdue_24h, error),
+                }
             }
             LookupStep::Unreadable if overdue_24h => {
-                self.release_unreadable(pending, Some(now), report).await;
+                self.release_unreadable(&mut guard, pending, Some(now), report)
+                    .await;
             }
             LookupStep::Unreadable => report.kept_pending += 1,
         }
+        guard.unlock().await;
     }
     async fn resolve_step(
         &self,
+        guard: &mut HoldScanGuard,
         pending: &PendingHold,
         overdue_24h: bool,
         report: &mut ScanReport,
     ) -> LookupStep {
-        let ctx = match self
-            .wallet
-            .hold_settlement_context(&pending.account, &pending.request)
-            .await
-        {
+        let ctx = match guard.context(pending).await {
             Ok(ctx) => ctx,
-            Err(err) => {
-                push_lookup_err(report, pending.clone(), err);
-                return LookupStep::Done;
-            }
+            Err(err) => return fail_lookup(report, pending, err),
         };
         if let Some(c) = &ctx {
             if let Some(amount) = c.resolved_amount {
@@ -235,26 +236,15 @@ impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
         let resolved = match self.lookup.lookup(pending, basis_ref).await {
             Ok(Some(res)) => res,
             Ok(None) => return LookupStep::Unreadable,
-            Err(err) => {
-                push_lookup_err(report, pending.clone(), err);
-                return LookupStep::Done;
-            }
+            Err(err) => return fail_lookup(report, pending, err),
         };
         if resolved.amount.minor_units == 0 && resolved.amount.currency == Currency::Usd {
-            self.release_unreadable(pending.clone(), None, report).await;
+            self.release_unreadable(guard, pending.clone(), None, report)
+                .await;
             return LookupStep::Done;
         }
-        match self
-            .wallet
-            .record_hold_settlement(
-                &pending.account,
-                &pending.request,
-                &pending.hold,
-                resolved.amount,
-                &resolved.basis,
-            )
-            .await
-        {
+        let amt = resolved.amount;
+        match guard.record_settlement(pending, amt, &resolved.basis).await {
             Ok(c) => c.resolved_amount.map_or(LookupStep::Unreadable, |amt| {
                 LookupStep::Settle(amt, c.basis)
             }),
@@ -265,56 +255,19 @@ impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
                 LookupStep::Done
             }
             Err(err) => {
-                push_settle_err(report, pending.clone(), resolved.amount, overdue_24h, err);
+                push_settle_err(report, pending.clone(), amt, overdue_24h, err);
                 LookupStep::Done
             }
         }
     }
-    async fn settle_known(
-        &self,
-        pending: PendingHold,
-        amount: Money,
-        basis: &PricingBasis,
-        overdue_24h: bool,
-        report: &mut ScanReport,
-    ) {
-        match self
-            .wallet
-            .settle(
-                &pending.account,
-                &pending.request,
-                &pending.hold,
-                amount,
-                basis,
-            )
-            .await
-        {
-            Ok(()) => report.settled += 1,
-            Err(WalletError::Rejected(
-                BillingRejection::AlreadySettled | BillingRejection::AlreadyReleased,
-            )) => report.already_finalized += 1,
-            Err(WalletError::Rejected(BillingRejection::OverdraftLimitExceeded)) => {
-                report.kept_pending += 1;
-                report.alerts.push(ScanAlert::SettleOverdraftExceeded {
-                    pending,
-                    amount,
-                    overdue_24h,
-                });
-            }
-            Err(error) => push_settle_err(report, pending, amount, overdue_24h, error),
-        }
-    }
     async fn release_unreadable(
         &self,
+        guard: &mut HoldScanGuard,
         pending: PendingHold,
         expired_at: Option<UnixMillis>,
         report: &mut ScanReport,
     ) {
-        match self
-            .wallet
-            .release_if_unreadable(&pending.account, &pending.request, &pending.hold)
-            .await
-        {
+        match guard.release_unreadable(self.wallet, &pending).await {
             Ok(ReleaseIfUnreadable::Released) => {
                 if let Some(released_at) = expired_at {
                     report.released_expired += 1;
@@ -336,12 +289,6 @@ impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
                 });
             }
         }
-    }
-}
-fn wallet_to_postgres(error: WalletError<PostgresError>) -> PostgresError {
-    match error {
-        WalletError::Storage(inner) => inner,
-        WalletError::Rejected(_) => PostgresError::UnknownHold,
     }
 }
 #[cfg(test)]
@@ -366,15 +313,12 @@ mod tests {
         HoldScanner, HoldUsageLookup, ResolvedHoldUsage, ScanAlert, ScanReport,
         DEFAULT_SCAN_INTERVAL, EXPIRE_AGE_MILLIS, SETTLE_AGE_MILLIS,
     };
-    use crate::testdb::{database_url, schema_pool};
+    use crate::testdb::{database_url, schema_pool_with};
     use crate::{PostgresError, PostgresWallet, ReleaseIfUnreadable};
 
-    fn block<T>(future: impl Future<Output = T>) -> T {
-        let rt = ok(tokio::runtime::Builder::new_multi_thread()
-            .enable_io()
-            .enable_time()
-            .build());
-        rt.block_on(future)
+    fn block<T>(fut: impl Future<Output = T>) -> T {
+        let mut b = tokio::runtime::Builder::new_multi_thread();
+        ok(b.enable_io().enable_time().build()).block_on(fut)
     }
     fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
         result.unwrap_or_else(|error| panic!("{error:?}"))
@@ -410,13 +354,14 @@ mod tests {
     }
     async fn funded_wallet(
         now: u64,
-        account: &str,
+        acc: &str,
         credit: u64,
+        max: u32,
     ) -> (PostgresWallet<ManualClock>, AccountId, KeyId) {
-        let pool = schema_pool(&database_url()).await;
+        let pool = schema_pool_with(&database_url(), max).await;
         ok(PostgresWallet::<ManualClock>::migrate(&pool).await);
         let wl = PostgresWallet::new(pool, ManualClock::new(UnixMillis(now)));
-        let ac = AccountId(account.into());
+        let ac = AccountId(acc.into());
         ok(wl.open_account(&ac, Currency::Usd).await);
         ok(wl.credit(&ac, &CreditId("c-1".into()), usd(credit)).await);
         (wl, ac, KeyId("scan-key".into()))
@@ -462,19 +407,23 @@ mod tests {
     struct BlockingLookup {
         entered: Arc<AtomicBool>,
         release: Arc<AtomicBool>,
-        amount: Money,
+        minor: u64,
     }
     impl HoldUsageLookup for BlockingLookup {
         type Error = &'static str;
         fn lookup(
             &self,
-            _pending: &PendingHold,
+            pending: &PendingHold,
             _basis: Option<&PricingBasis>,
         ) -> impl Future<Output = Result<Option<ResolvedHoldUsage>, Self::Error>> + Send {
+            let hit = pending.request.0 == "req-a-ov";
             let en = Arc::clone(&self.entered);
             let rel = Arc::clone(&self.release);
-            let minor = self.amount.minor_units;
+            let minor = self.minor;
             async move {
+                if !hit {
+                    return Ok(None);
+                }
                 en.store(true, Ordering::SeqCst);
                 while !rel.load(Ordering::SeqCst) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -487,7 +436,7 @@ mod tests {
     fn scanner_settles_past_1h_and_releases_unreadable_past_24h() {
         block(async {
             assert_eq!(DEFAULT_SCAN_INTERVAL.as_secs(), 600);
-            let (wl, ac, ky) = funded_wallet(1_000, "scan-settle", 100).await;
+            let (wl, ac, ky) = funded_wallet(1_000, "scan-settle", 100, 1).await;
             let rq = RequestId("req-1h".into());
             let hd = ok(wl.hold(&ac, &rq, &ky, None, usd(100)).await);
             ok(wl
@@ -500,7 +449,7 @@ mod tests {
             assert_eq!(counts(&after), [1, 1, 0, 0, 0]);
             assert_eq!(after.alerts, Vec::new());
             assert_eq!(bal(&wl, &ac).await, signed_usd(-30));
-            let (w2, a2, k2) = funded_wallet(2_000, "scan-expire", 80).await;
+            let (w2, a2, k2) = funded_wallet(2_000, "scan-expire", 80, 1).await;
             let _ = open_saved(&w2, &a2, &k2, "req-unreadable", 50).await;
             let s2 = HoldScanner::new(&w2);
             let mid = scan(&s2, 2_000 + EXPIRE_AGE_MILLIS).await;
@@ -520,7 +469,7 @@ mod tests {
     #[test]
     fn scanner_keeps_overdrafted_settle_unfinished_past_24h_and_settles_after_credit() {
         block(async {
-            let (wl, ac, ky) = funded_wallet(1_000, "scan-overdraft", 100).await;
+            let (wl, ac, ky) = funded_wallet(1_000, "scan-overdraft", 100, 1).await;
             let rq = RequestId("req-od".into());
             let hd = ok(wl.hold(&ac, &rq, &ky, None, usd(100)).await);
             let (ba, bb) = (basis_v("v-saved"), basis_v("v-actual"));
@@ -554,7 +503,7 @@ mod tests {
     #[test]
     fn scanner_external_lookup_context_guards_and_overlapping_scan_serialization() {
         block(async {
-            let (wl, ac, ky) = funded_wallet(3_000, "scan-lookup", 300).await;
+            let (wl, ac, ky) = funded_wallet(3_000, "scan-lookup", 300, 1).await;
             let _ = open_saved(&wl, &ac, &ky, "req-recovered", 50).await;
             let _ = open_saved(&wl, &ac, &ky, "req-zero", 40).await;
             let r3 = open_saved(&wl, &ac, &ky, "req-err", 30).await;
@@ -572,7 +521,7 @@ mod tests {
             ));
             assert_eq!(bal(&wl, &ac).await, signed_usd(200));
             assert_eq!(ok(wl.held(&ac, &r3).await), usd(30));
-            let (wc, a2, k2) = funded_wallet(4_000, "scan-race", 500).await;
+            let (wc, a2, k2) = funded_wallet(4_000, "scan-race", 500, 1).await;
             let r1 = RequestId("req-resolved".into());
             let r2 = RequestId("req-closed".into());
             let h1 = ok(wc.hold(&a2, &r1, &k2, None, usd(50)).await);
@@ -596,8 +545,9 @@ mod tests {
     #[test]
     fn overlapping_none_scan_cannot_release_hold_while_positive_lookup_is_in_flight() {
         block(async {
-            let (wl, ac, ky) = funded_wallet(5_000, "scan-overlap", 200).await;
-            let rq = open_saved(&wl, &ac, &ky, "req-ov", 50).await;
+            let (wl, ac, ky) = funded_wallet(5_000, "scan-overlap", 200, 2).await;
+            let rq = open_saved(&wl, &ac, &ky, "req-a-ov", 50).await;
+            let _ = open_saved(&wl, &ac, &ky, "req-b-other", 40).await;
             let wl = Arc::new(wl);
             let entered = Arc::new(AtomicBool::new(false));
             let release = Arc::new(AtomicBool::new(false));
@@ -606,7 +556,7 @@ mod tests {
             let lk = BlockingLookup {
                 entered: Arc::clone(&entered),
                 release: Arc::clone(&release),
-                amount: usd(100),
+                minor: 100,
             };
             let pos =
                 tokio::spawn(
@@ -616,13 +566,16 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let none_rep = scan(&HoldScanner::new(&wl), now.0).await;
-            assert_eq!(counts(&none_rep), [1, 0, 0, 0, 1]);
-            assert_eq!(none_rep.alerts, Vec::new());
+            assert_eq!(counts(&none_rep), [2, 0, 0, 1, 1]);
+            assert!(matches!(
+                none_rep.alerts.as_slice(),
+                [ScanAlert::ExpiredReleased { pending, .. }] if pending.request.0 == "req-b-other"
+            ));
             assert_eq!(ok(wl.held(&ac, &rq).await), usd(50));
             release.store(true, Ordering::SeqCst);
             let pos_rep = ok(ok(pos.await));
-            assert_eq!(counts(&pos_rep), [1, 1, 0, 0, 0]);
-            assert_eq!(pos_rep.already_finalized, 0);
+            assert_eq!(counts(&pos_rep), [2, 1, 0, 0, 0]);
+            assert_eq!(pos_rep.already_finalized, 1);
             assert_eq!(bal(&wl, &ac).await, signed_usd(100));
         });
     }

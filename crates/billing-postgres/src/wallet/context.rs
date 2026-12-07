@@ -1,15 +1,15 @@
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::{HoldId, PricingBasis};
+use billing::model::{HoldId, PendingHold, PricingBasis};
 use billing_domain::{post_release, validate_pricing_basis, ExistingHold, ReleaseRequest};
 use kernel::model::{AccountId, Currency, Money, RequestId, UnixMillis};
 use kernel::ports::Clock;
-use sqlx::Row;
+use sqlx::{Acquire, Row};
 
 use super::basis::{basis_from_row, insert_basis};
 use super::{
     currency_code, database, finish, from_domain, insert_entries, lock_balance, lock_hold,
     lock_key, money, open_currency, parse_currency, peek_key, reject_closed, rejected,
-    set_hold_state, storage, write_balance, PostgresWallet, Tx,
+    set_hold_state, settle_in, storage, write_balance, PostgresWallet, Tx,
 };
 use crate::PostgresError;
 
@@ -31,8 +31,12 @@ pub enum ReleaseIfUnreadable {
 const SELECT_CONTEXT_SQL: &str = "SELECT c.basis_id, c.resolved_currency, c.resolved_amount, b.channel AS basis_channel, b.model AS basis_model, b.price_version AS basis_price_version, b.customer AS basis_customer, b.at AS basis_at, b.cost_input_currency, b.cost_input, b.cost_cached_input_currency, b.cost_cached_input, b.cost_output_currency, b.cost_output, b.selling_input_currency, b.selling_input, b.selling_cached_input_currency, b.selling_cached_input, b.selling_output_currency, b.selling_output FROM hold_settlement_contexts c JOIN settlement_bases b ON b.id = c.basis_id WHERE c.account = $1 AND c.request = $2";
 const LOCK_CONTEXT_SQL: &str = "SELECT c.basis_id, c.resolved_currency, c.resolved_amount, b.channel AS basis_channel, b.model AS basis_model, b.price_version AS basis_price_version, b.customer AS basis_customer, b.at AS basis_at, b.cost_input_currency, b.cost_input, b.cost_cached_input_currency, b.cost_cached_input, b.cost_output_currency, b.cost_output, b.selling_input_currency, b.selling_input, b.selling_cached_input_currency, b.selling_cached_input, b.selling_output_currency, b.selling_output FROM hold_settlement_contexts c JOIN settlement_bases b ON b.id = c.basis_id WHERE c.account = $1 AND c.request = $2 FOR UPDATE OF c";
 const TRY_SCAN_LOCK_SQL: &str = "SELECT k, pg_try_advisory_lock(k) FROM (SELECT hashtextextended(current_schema() || ':' || $1, 7919) AS k) s";
+const INS_BASIS_SQL: &str =
+    "INSERT INTO hold_settlement_contexts (account, request, basis_id) VALUES ($1, $2, $3)";
+const INS_RESOLVED_SQL: &str = "INSERT INTO hold_settlement_contexts (account, request, basis_id, resolved_currency, resolved_amount) VALUES ($1, $2, $3, $4, $5)";
+type PgConn = sqlx::pool::PoolConnection<sqlx::Postgres>;
 pub(crate) struct HoldScanGuard {
-    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    conn: Option<PgConn>,
     key: i64,
 }
 impl Drop for HoldScanGuard {
@@ -43,15 +47,62 @@ impl Drop for HoldScanGuard {
     }
 }
 impl HoldScanGuard {
+    fn conn_mut(&mut self) -> Result<&mut PgConn, PostgresError> {
+        self.conn.as_mut().ok_or(PostgresError::UnknownHold)
+    }
+    async fn begin(&mut self) -> Result<Tx<'_>, WalletError<PostgresError>> {
+        let conn = self.conn_mut().map_err(WalletError::Storage)?;
+        conn.begin().await.map_err(storage)
+    }
+    pub(crate) async fn context(
+        &mut self,
+        pending: &PendingHold,
+    ) -> Result<Option<HoldSettlementContext>, PostgresError> {
+        let conn = &mut **self.conn_mut()?;
+        fetch_context(conn, SELECT_CONTEXT_SQL, &pending.account, &pending.request).await
+    }
+    pub(crate) async fn record_settlement(
+        &mut self,
+        p: &PendingHold,
+        amt: Money,
+        basis: &PricingBasis,
+    ) -> Result<HoldSettlementContext, WalletError<PostgresError>> {
+        let mut tx = self.begin().await?;
+        let res = record_settlement_in(&mut tx, &p.account, &p.request, &p.hold, amt, basis).await;
+        finish(tx, res).await
+    }
+    pub(crate) async fn settle<C: Clock>(
+        &mut self,
+        wallet: &PostgresWallet<C>,
+        p: &PendingHold,
+        amt: Money,
+        basis: &PricingBasis,
+    ) -> Result<(), WalletError<PostgresError>> {
+        let mut tx = self.begin().await?;
+        let now = wallet.clock.now();
+        let res = settle_in(&mut tx, now, &p.account, &p.request, &p.hold, amt, basis).await;
+        finish_settle(tx, res, (&p.account, &p.request, &p.hold), amt, basis).await
+    }
+    pub(crate) async fn release_unreadable<C: Clock>(
+        &mut self,
+        wallet: &PostgresWallet<C>,
+        p: &PendingHold,
+    ) -> Result<ReleaseIfUnreadable, WalletError<PostgresError>> {
+        let mut tx = self.begin().await?;
+        let now = wallet.clock.now();
+        let res = release_if_unreadable_in(&mut tx, now, &p.account, &p.request, &p.hold).await;
+        finish(tx, res).await
+    }
     pub(crate) async fn unlock(mut self) {
-        if let Some(mut conn) = self.conn.take() {
-            let ok = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
-                .bind(self.key)
-                .fetch_one(&mut *conn)
-                .await;
-            if !matches!(ok, Ok(true)) {
-                conn.close_on_drop();
-            }
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        let ok = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
+            .bind(self.key)
+            .fetch_one(&mut **conn)
+            .await;
+        if matches!(ok, Ok(true)) {
+            let _ = self.conn.take();
         }
     }
 }
@@ -61,24 +112,22 @@ impl<C> PostgresWallet<C> {
         account: &AccountId,
         request: &RequestId,
     ) -> Result<Option<HoldScanGuard>, PostgresError> {
-        let mut conn = self.pool.acquire().await.map_err(database)?;
+        let conn = self.pool.acquire().await.map_err(database)?;
+        let mut guard = HoldScanGuard {
+            conn: Some(conn),
+            key: 0,
+        };
         let (ac, rq) = (account.0.as_str(), request.0.as_str());
         let tag = format!("{}:{ac}:{}:{rq}", ac.len(), rq.len());
-        let (key, acquired): (i64, bool) = match sqlx::query_as(TRY_SCAN_LOCK_SQL)
-            .bind(tag.as_str())
-            .fetch_one(&mut *conn)
-            .await
-        {
-            Ok(row) => row,
-            Err(error) => {
-                conn.close_on_drop();
-                return Err(database(error));
-            }
-        };
-        Ok(acquired.then_some(HoldScanGuard {
-            conn: Some(conn),
-            key,
-        }))
+        let q = sqlx::query_as(TRY_SCAN_LOCK_SQL).bind(tag.as_str());
+        let c = &mut **guard.conn_mut()?;
+        let (key, acquired): (i64, bool) = q.fetch_one(c).await.map_err(database)?;
+        if !acquired {
+            let _ = guard.conn.take();
+            return Ok(None);
+        }
+        guard.key = key;
+        Ok(Some(guard))
     }
     /// 读取一笔冻结的持久化结算上下文（若未登记返回 `Ok(None)`）。
     ///
@@ -89,13 +138,7 @@ impl<C> PostgresWallet<C> {
         account: &AccountId,
         request: &RequestId,
     ) -> Result<Option<HoldSettlementContext>, PostgresError> {
-        let row = sqlx::query(SELECT_CONTEXT_SQL)
-            .bind(account.0.as_str())
-            .bind(request.0.as_str())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(database)?;
-        row.as_ref().map(context_from_row).transpose()
+        fetch_context(&self.pool, SELECT_CONTEXT_SQL, account, request).await
     }
     /// 为一笔仍处于 `open` 的冻结登记实际渠道 `PricingBasis`（幂等，不覆盖已确认的结算金额）。
     ///
@@ -145,6 +188,43 @@ impl<C: Clock> PostgresWallet<C> {
         finish(tx, res).await
     }
 }
+async fn fetch_context<'e, E: sqlx::PgExecutor<'e>>(
+    exec: E,
+    sql: &str,
+    account: &AccountId,
+    request: &RequestId,
+) -> Result<Option<HoldSettlementContext>, PostgresError> {
+    let (ac, rq) = (account.0.as_str(), request.0.as_str());
+    let q = sqlx::query(sql).bind(ac).bind(rq);
+    let row = q.fetch_optional(exec).await.map_err(database)?;
+    row.as_ref().map(context_from_row).transpose()
+}
+pub(super) async fn finish_settle(
+    mut tx: Tx<'_>,
+    res: Result<(), WalletError<PostgresError>>,
+    (ac, rq, hd): (&AccountId, &RequestId, &HoldId),
+    amount: Money,
+    basis: &PricingBasis,
+) -> Result<(), WalletError<PostgresError>> {
+    let is_od = matches!(
+        res,
+        Err(WalletError::Rejected(
+            BillingRejection::OverdraftLimitExceeded
+        ))
+    );
+    if is_od && validate_pricing_basis(basis).is_ok() {
+        let out = match record_settlement_in(&mut tx, ac, rq, hd, amount, basis).await {
+            Ok(c) if c.basis == *basis && c.resolved_amount == Some(amount) => {
+                tx.commit().await.map_err(storage)?;
+                return res;
+            }
+            Ok(_) => Err(WalletError::Storage(PostgresError::UnknownEntry)),
+            Err(err) => Err(err),
+        };
+        return finish(tx, out).await;
+    }
+    finish(tx, res).await
+}
 async fn save_basis_in(
     tx: &mut Tx<'_>,
     account: &AccountId,
@@ -157,28 +237,13 @@ async fn save_basis_in(
         return Err(reject_closed(None));
     };
     let _ = open_currency(&existing, &stored, hold)?;
-    let (ac, rq) = (account.0.as_str(), request.0.as_str());
-    let exists = sqlx::query_scalar::<_, i64>(
-        "SELECT basis_id FROM hold_settlement_contexts WHERE account = $1 AND request = $2 FOR UPDATE",
-    )
-    .bind(ac)
-    .bind(rq)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(storage)?;
-    if exists.is_some() {
+    if lock_context(tx, account, request).await?.is_some() {
         return Ok(());
     }
     let basis_id = insert_basis(tx, basis).await?;
-    sqlx::query(
-        "INSERT INTO hold_settlement_contexts (account, request, basis_id) VALUES ($1, $2, $3)",
-    )
-    .bind(ac)
-    .bind(rq)
-    .bind(basis_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(storage)?;
+    let (ac, rq) = (account.0.as_str(), request.0.as_str());
+    let q = sqlx::query(INS_BASIS_SQL).bind(ac).bind(rq).bind(basis_id);
+    q.execute(&mut **tx).await.map_err(storage)?;
     Ok(())
 }
 pub(super) async fn record_settlement_in(
@@ -219,17 +284,9 @@ pub(super) async fn record_settlement_in(
         query.execute(&mut **tx).await.map_err(storage)?;
     } else {
         let basis_id = insert_basis(tx, basis).await?;
-        sqlx::query(
-            "INSERT INTO hold_settlement_contexts (account, request, basis_id, resolved_currency, resolved_amount) VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(ac)
-        .bind(rq)
-        .bind(basis_id)
-        .bind(cc)
-        .bind(minor)
-        .execute(&mut **tx)
-        .await
-        .map_err(storage)?;
+        let q = sqlx::query(INS_RESOLVED_SQL).bind(ac).bind(rq);
+        let q = q.bind(basis_id).bind(cc).bind(minor);
+        q.execute(&mut **tx).await.map_err(storage)?;
     }
     Ok(HoldSettlementContext {
         basis: basis.clone(),
@@ -280,15 +337,8 @@ pub(super) async fn lock_context(
     account: &AccountId,
     request: &RequestId,
 ) -> Result<Option<HoldSettlementContext>, WalletError<PostgresError>> {
-    let row = sqlx::query(LOCK_CONTEXT_SQL)
-        .bind(account.0.as_str())
-        .bind(request.0.as_str())
-        .fetch_optional(&mut **tx)
+    fetch_context(&mut **tx, LOCK_CONTEXT_SQL, account, request)
         .await
-        .map_err(storage)?;
-    row.as_ref()
-        .map(context_from_row)
-        .transpose()
         .map_err(WalletError::Storage)
 }
 fn context_from_row(row: &sqlx::postgres::PgRow) -> Result<HoldSettlementContext, PostgresError> {

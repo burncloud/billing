@@ -20,6 +20,7 @@ mod basis;
 mod context;
 mod statement;
 
+pub(crate) use context::HoldScanGuard;
 pub use context::{HoldSettlementContext, ReleaseIfUnreadable};
 pub use statement::{AccountBalances, LedgerCursor, LedgerLine, LedgerPage, PageSize};
 
@@ -202,24 +203,7 @@ impl<C: Clock + Sync> Wallet for PostgresWallet<C> {
             basis,
         )
         .await;
-        if matches!(
-            result,
-            Err(WalletError::Rejected(
-                BillingRejection::OverdraftLimitExceeded
-            ))
-        ) && billing_domain::validate_pricing_basis(basis).is_ok()
-        {
-            let committed =
-                context::record_settlement_in(&mut tx, account, request, hold, amount, basis)
-                    .await?;
-            if committed.basis != *basis || committed.resolved_amount != Some(amount) {
-                tx.rollback().await.map_err(storage)?;
-                return Err(WalletError::Storage(PostgresError::UnknownEntry));
-            }
-            tx.commit().await.map_err(storage)?;
-            return result;
-        }
-        finish(tx, result).await
+        context::finish_settle(tx, result, (account, request, hold), amount, basis).await
     }
 
     async fn release(
@@ -331,7 +315,7 @@ async fn hold_in(
     Ok(hold_id)
 }
 
-async fn settle_in(
+pub(super) async fn settle_in(
     tx: &mut Tx<'_>,
     now: UnixMillis,
     account: &AccountId,
