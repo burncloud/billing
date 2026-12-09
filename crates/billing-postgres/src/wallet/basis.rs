@@ -15,11 +15,33 @@ const COLUMNS: [&str; 6] = [
     "selling_output",
 ];
 
+#[cfg(test)]
+thread_local! {
+    static VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(super) fn take_validation_count() -> usize {
+    VALIDATIONS.with(|count| count.replace(0))
+}
+#[derive(Clone, Copy)]
+pub(super) struct ValidatedBasis<'a>(&'a PricingBasis);
+impl<'a> ValidatedBasis<'a> {
+    pub(super) fn validate(basis: &'a PricingBasis) -> Result<Self, WalletError<PostgresError>> {
+        #[cfg(test)]
+        VALIDATIONS.with(|count| count.set(count.get() + 1));
+        validate_pricing_basis(basis).map_err(WalletError::Rejected)?;
+        Ok(Self(basis))
+    }
+    pub(super) const fn as_basis(self) -> &'a PricingBasis {
+        self.0
+    }
+}
+
 pub(super) async fn insert_basis(
     tx: &mut Tx<'_>,
-    basis: &PricingBasis,
+    validated: ValidatedBasis<'_>,
 ) -> Result<i64, WalletError<PostgresError>> {
-    validate_pricing_basis(basis).map_err(WalletError::Rejected)?;
+    let basis = validated.0;
     let at =
         i64::try_from(basis.at.0).map_err(|_| WalletError::Rejected(BillingRejection::Overflow))?;
     let mut query = sqlx::query_scalar::<_, i64>(

@@ -1,11 +1,11 @@
 use billing::errors::{BillingRejection, WalletError};
 use billing::model::{HoldId, PendingHold, PricingBasis};
-use billing_domain::{post_release, validate_pricing_basis, ExistingHold, ReleaseRequest};
+use billing_domain::{post_release, ExistingHold, ReleaseRequest};
 use kernel::model::{AccountId, Currency, Money, RequestId, UnixMillis};
 use kernel::ports::Clock;
 use sqlx::{Acquire, Row};
 
-use super::basis::{basis_from_row, insert_basis};
+use super::basis::{basis_from_row, insert_basis, ValidatedBasis};
 use super::{
     currency_code, database, finish, from_domain, insert_entries, lock_balance, lock_hold,
     lock_key, money, open_currency, parse_currency, peek_key, reject_closed, rejected,
@@ -67,8 +67,10 @@ impl HoldScanGuard {
         amt: Money,
         basis: &PricingBasis,
     ) -> Result<HoldSettlementContext, WalletError<PostgresError>> {
+        let validated = ValidatedBasis::validate(basis)?;
         let mut tx = self.begin().await?;
-        let res = record_settlement_in(&mut tx, &p.account, &p.request, &p.hold, amt, basis).await;
+        let res =
+            record_settlement_in(&mut tx, &p.account, &p.request, &p.hold, amt, validated).await;
         finish(tx, res).await
     }
     pub(crate) async fn settle<C: Clock>(
@@ -167,8 +169,9 @@ impl<C> PostgresWallet<C> {
         amount: Money,
         basis: &PricingBasis,
     ) -> Result<HoldSettlementContext, WalletError<PostgresError>> {
+        let validated = ValidatedBasis::validate(basis)?;
         let mut tx = self.pool.begin().await.map_err(storage)?;
-        let res = record_settlement_in(&mut tx, account, request, hold, amount, basis).await;
+        let res = record_settlement_in(&mut tx, account, request, hold, amount, validated).await;
         finish(tx, res).await
     }
 }
@@ -212,8 +215,11 @@ pub(super) async fn finish_settle(
             BillingRejection::OverdraftLimitExceeded
         ))
     );
-    if is_od && validate_pricing_basis(basis).is_ok() {
-        let out = match record_settlement_in(&mut tx, ac, rq, hd, amount, basis).await {
+    if let Some(validated) = is_od
+        .then(|| ValidatedBasis::validate(basis).ok())
+        .flatten()
+    {
+        let out = match record_settlement_in(&mut tx, ac, rq, hd, amount, validated).await {
             Ok(c) if c.basis == *basis && c.resolved_amount == Some(amount) => {
                 tx.commit().await.map_err(storage)?;
                 return res;
@@ -232,7 +238,7 @@ async fn save_basis_in(
     hold: &HoldId,
     basis: &PricingBasis,
 ) -> Result<(), WalletError<PostgresError>> {
-    validate_pricing_basis(basis).map_err(WalletError::Rejected)?;
+    let validated = ValidatedBasis::validate(basis)?;
     let Some((existing, stored)) = lock_hold(tx, account, request).await? else {
         return Err(reject_closed(None));
     };
@@ -240,7 +246,7 @@ async fn save_basis_in(
     if lock_context(tx, account, request).await?.is_some() {
         return Ok(());
     }
-    let basis_id = insert_basis(tx, basis).await?;
+    let basis_id = insert_basis(tx, validated).await?;
     let (ac, rq) = (account.0.as_str(), request.0.as_str());
     let q = sqlx::query(INS_BASIS_SQL).bind(ac).bind(rq).bind(basis_id);
     q.execute(&mut **tx).await.map_err(storage)?;
@@ -252,20 +258,20 @@ pub(super) async fn record_settlement_in(
     request: &RequestId,
     hold: &HoldId,
     amount: Money,
-    basis: &PricingBasis,
+    validated: ValidatedBasis<'_>,
 ) -> Result<HoldSettlementContext, WalletError<PostgresError>> {
     if amount.currency != Currency::Usd {
         return Err(rejected(BillingRejection::CurrencyMismatch));
     }
     let minor =
         i64::try_from(amount.minor_units).map_err(|_| rejected(BillingRejection::Overflow))?;
-    validate_pricing_basis(basis).map_err(WalletError::Rejected)?;
     let Some((existing, stored)) = lock_hold(tx, account, request).await? else {
         return Err(reject_closed(None));
     };
     if open_currency(&existing, &stored, hold)? != amount.currency {
         return Err(rejected(BillingRejection::CurrencyMismatch));
     }
+    let basis = validated.as_basis();
     let (ac, rq) = (account.0.as_str(), request.0.as_str());
     let cc = currency_code(amount.currency);
     if let Some(ctx) = lock_context(tx, account, request).await? {
@@ -279,11 +285,11 @@ pub(super) async fn record_settlement_in(
         };
         let mut query = sqlx::query(sql).bind(ac).bind(rq).bind(cc).bind(minor);
         if ctx.basis != *basis {
-            query = query.bind(insert_basis(tx, basis).await?);
+            query = query.bind(insert_basis(tx, validated).await?);
         }
         query.execute(&mut **tx).await.map_err(storage)?;
     } else {
-        let basis_id = insert_basis(tx, basis).await?;
+        let basis_id = insert_basis(tx, validated).await?;
         let q = sqlx::query(INS_RESOLVED_SQL).bind(ac).bind(rq);
         let q = q.bind(basis_id).bind(cc).bind(minor);
         q.execute(&mut **tx).await.map_err(storage)?;
