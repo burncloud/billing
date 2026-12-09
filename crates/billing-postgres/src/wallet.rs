@@ -4,8 +4,8 @@ use billing::model::{
 };
 use billing::ports::Wallet;
 use billing_domain::{
-    post_hold, post_release, post_settle_priced, ExistingHold, HoldRequest, OpenHold,
-    ReleaseRequest, SettleRequest, SpendSoFar, StorageFault, WalletSnapshot,
+    post_hold, post_release, post_settle, ExistingHold, HoldRequest, OpenHold, ReleaseRequest,
+    SettleRequest, SpendSoFar, StorageFault, WalletSnapshot,
 };
 use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
 use kernel::ports::Clock;
@@ -342,20 +342,25 @@ pub(super) async fn settle_in(
     let Some(balance) = lock_balance(tx, account, currency).await? else {
         return Err(WalletError::Storage(PostgresError::MissingBalance));
     };
-    let posted = from_domain(post_settle_priced(
-        &SettleRequest {
-            account,
-            request,
-            amount,
-            at: now,
-            balance,
-            existing: Some(existing),
-        },
-        basis,
-    ))?;
+    let posted = from_domain(post_settle(&SettleRequest {
+        account,
+        request,
+        amount,
+        at: now,
+        balance,
+        existing: Some(existing),
+    }))?;
+    let validated = basis::ValidatedBasis::validate(basis)?;
     write_balance(tx, account, posted.balance).await?;
     set_hold_state(tx, account, request, "settled").await?;
-    insert_entries(tx, &posted.entries).await?;
+    if !posted.entries.is_empty() {
+        let basis_id = basis::insert_basis(tx, validated).await?;
+        for entry in &posted.entries {
+            insert_entry_row(tx, entry, Some(basis_id))
+                .await
+                .map_err(WalletError::Storage)?;
+        }
+    }
     Ok(())
 }
 
@@ -610,20 +615,19 @@ pub(super) async fn insert_entries(
     tx: &mut Tx<'_>,
     entries: &[Entry],
 ) -> Result<(), WalletError<PostgresError>> {
+    let mut validated: Vec<basis::ValidatedBasis<'_>> = Vec::new();
+    for basis in entries.iter().filter_map(|entry| entry.basis.as_ref()) {
+        if validated.iter().all(|known| known.as_basis() != basis) {
+            validated.push(basis::ValidatedBasis::validate(basis)?);
+        }
+    }
     let mut saved: Vec<(&PricingBasis, i64)> = Vec::new();
+    for item in validated {
+        saved.push((item.as_basis(), basis::insert_basis(tx, item).await?));
+    }
+    let id_of = |b| saved.iter().find_map(|(k, id)| (*k == b).then_some(*id));
     for entry in entries {
-        let basis_id = match &entry.basis {
-            None => None,
-            Some(basis) => {
-                if let Some((_, id)) = saved.iter().find(|(known, _)| *known == basis) {
-                    Some(*id)
-                } else {
-                    let id = basis::insert_basis(tx, basis).await?;
-                    saved.push((basis, id));
-                    Some(id)
-                }
-            }
-        };
+        let basis_id = entry.basis.as_ref().and_then(id_of);
         insert_entry_row(tx, entry, basis_id)
             .await
             .map_err(WalletError::Storage)?;
@@ -1470,6 +1474,73 @@ mod tests {
             assert!(matches!(result, Err(WalletError::Rejected(got)) if got == expected));
             assert_eq!(counts, (0, 0));
         }
+    }
+
+    #[test]
+    fn insert_entries_rejects_valid_then_invalid_batch_without_partial_writes() {
+        use billing::model::{Direction, Entry, EntryRef, LedgerAccount};
+        let drive = TokioDrive::start();
+        let store = drive_open(&database_url(), drive.runtime.handle());
+        let entry = |basis| Entry {
+            reference: EntryRef::Request(RequestId("r".into())),
+            account: LedgerAccount::Revenue,
+            key: None,
+            direction: Direction::Credit,
+            amount: usd(1),
+            at: UnixMillis(3),
+            basis,
+        };
+        let (mut bad_ccy, mut bad_ovf) = (sample_basis(), sample_basis());
+        bad_ccy.selling.output.currency = Currency::Cny;
+        bad_ovf.cost.input.minor_units = 9_223_372_036_854_775_808;
+        let sql = "SELECT (SELECT count(*) FROM settlement_bases), (SELECT count(*) FROM entries)";
+        store.call(async {
+            for (bad, expected) in [
+                (bad_ccy, BillingRejection::UnsupportedCurrency),
+                (bad_ovf, BillingRejection::Overflow),
+            ] {
+                let batch = [entry(None), entry(Some(sample_basis())), entry(Some(bad))];
+                let mut tx = store.wallet.pool.begin().await.expect("begin");
+                let res = super::insert_entries(&mut tx, &batch).await;
+                let counts: (i64, i64) = sqlx::query_as(sql).fetch_one(&mut *tx).await.expect("c");
+                tx.rollback().await.expect("rollback");
+                assert!(matches!(res, Err(WalletError::Rejected(got)) if got == expected));
+                assert_eq!(counts, (0, 0));
+            }
+        });
+    }
+
+    #[test]
+    fn settle_and_context_paths_validate_basis_once() {
+        use billing::model::{SellingPriceVersionId, DEFAULT_USD_OVERDRAFT_LIMIT};
+        use BillingRejection::{OverdraftLimitExceeded, UnsupportedCurrency};
+        let mut rt = tokio::runtime::Builder::new_current_thread();
+        let rt = rt.enable_io().enable_time().build().expect("rt");
+        rt.block_on(async {
+            let pg = open_store(&database_url(), rt.handle().clone()).await;
+            let wl = &pg.wallet;
+            let (ac, ky) = (AccountId("once".into()), KeyId("once-k".into()));
+            let (r1, r2) = (RequestId("r1".into()), RequestId("r2".into()));
+            wl.deposit(&ac, usd(100)).await.expect("dep");
+            let h1 = wl.hold(&ac, &r1, &ky, None, usd(40)).await.expect("h1");
+            let h2 = wl.hold(&ac, &r2, &ky, None, usd(40)).await.expect("h2");
+            let (b1, mut b2, mut bad) = (sample_basis(), sample_basis(), sample_basis());
+            b2.price = SellingPriceVersionId("sp-2".into());
+            bad.cost.input.currency = Currency::Cny;
+            let (c, amt) = (super::basis::take_validation_count, usd(30));
+            let _ = c();
+            let sb = wl.save_hold_basis(&ac, &r1, &h1, &bad).await;
+            assert!(matches!(sb, Err(WalletError::Rejected(UnsupportedCurrency))) && c() == 1);
+            assert!(wl.save_hold_basis(&ac, &r1, &h1, &b1).await.is_ok() && c() == 1);
+            let rb = wl.record_hold_settlement(&ac, &r1, &h1, amt, &bad).await;
+            assert!(matches!(rb, Err(WalletError::Rejected(UnsupportedCurrency))) && c() == 1);
+            let ro = wl.record_hold_settlement(&ac, &r1, &h1, amt, &b2).await;
+            assert!(ro.is_ok() && c() == 1);
+            assert!(wl.settle(&ac, &r1, &h1, amt, &b2).await.is_ok() && c() == 1);
+            let huge = usd(100 + DEFAULT_USD_OVERDRAFT_LIMIT + 1);
+            let od = wl.settle(&ac, &r2, &h2, huge, &b1).await;
+            assert!(matches!(od, Err(WalletError::Rejected(OverdraftLimitExceeded))) && c() == 1);
+        });
     }
 
     #[test]
