@@ -39,6 +39,7 @@ pub struct ManualClock {
 }
 
 impl ManualClock {
+    /// 用初始时间戳构造可拨动时钟。
     #[must_use]
     pub fn new(now: UnixMillis) -> Self {
         Self {
@@ -61,6 +62,7 @@ pub struct MemoryWallet<C> {
 }
 
 impl<C> MemoryWallet<C> {
+    /// 使用给定 [`Clock`] 构造空的内存钱包。
     #[must_use]
     pub fn new(clock: C) -> Self {
         Self {

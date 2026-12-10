@@ -2,6 +2,7 @@ use billing::model::TokenUsage;
 use billing::ports::Pricing;
 use kernel::model::{Currency, Money};
 
+/// 计价单价对应的 token 基数（每百万 token）。
 pub const TOKENS_PER_PRICE_UNIT: u64 = 1_000_000;
 
 /// 每百万 token 的价格，单位是 `Money::minor_units`。
@@ -9,26 +10,34 @@ pub const TOKENS_PER_PRICE_UNIT: u64 = 1_000_000;
 pub struct NanosPerMillionTokens(u64);
 
 impl NanosPerMillionTokens {
+    /// 用原始最小货币单位数值构造每百万 token 单价。
     #[must_use]
     pub const fn new(value: u64) -> Self {
         Self(value)
     }
 
+    /// 取出底层的最小货币单位数值。
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
     }
 }
 
+/// 构造 [`ModelPrice`] 时单价参数不合法的拒绝原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PriceRejection {
+    /// 币种不受支持（当前只支持 USD）。
     UnsupportedCurrency,
+    /// 输入或输出单价为 0。
     ZeroRate,
+    /// 缓存命中输入单价高于普通输入单价。
     CachedInputAboveInput,
 }
 
+/// 计算一次用量费用时的错误。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PricingError {
+    /// 计价算术溢出，无法放进 `u64`。
     Overflow,
 }
 

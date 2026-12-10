@@ -4,73 +4,114 @@ use billing::model::{
 };
 use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
 
+/// 账户在单一币种下的余额快照。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalletSnapshot {
+    /// 当前可用余额（允许为负）。
     pub available: SignedMoney,
+    /// 当前冻结中的金额。
     pub held: Money,
 }
 
+/// 一笔仍处于未结束状态的冻结记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenHold {
+    /// 发起该冻结的 API Key 标识。
     pub key: KeyId,
+    /// 该笔冻结当前锁定的金额。
     pub amount: Money,
 }
 
+/// 同一 `(account, request)` 已存在的冻结状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExistingHold {
+    /// 冻结仍未结束，携带对应密钥与金额。
     Open(OpenHold),
+    /// 冻结已完成结算。
     Settled,
+    /// 冻结已释放。
     Released,
 }
 
+/// 限额统计窗口内某把 key 已消耗与待结算金额。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpendSoFar {
+    /// 窗口内已结算的累计金额。
     pub settled: Money,
+    /// 窗口内仍未结束的冻结总额。
     pub open: Money,
 }
 
+/// 记账前发现的底层存储数据损坏或缺失。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageFault {
+    /// 目标账户在对应币种下缺少余额行。
     MissingBalance,
+    /// 余额行上的冻结额小于当前待结束冻结的金额。
     HeldBelowOpen,
 }
 
 /// 金额为 0 的分录不写进 `entries`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Posted {
+    /// 本次操作生成的复式分录列表。
     pub entries: Vec<Entry>,
+    /// 本次操作后的账户余额快照。
     pub balance: WalletSnapshot,
 }
 
+/// 发起冻结记账的输入参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoldRequest<'a> {
+    /// 扣款账户标识。
     pub account: &'a AccountId,
+    /// 请求幂等标识。
     pub request: &'a RequestId,
+    /// 发起请求的 API Key 标识。
     pub key: &'a KeyId,
+    /// 可选的密钥消费限额规则。
     pub cap: Option<KeyCap>,
+    /// 本次请求冻结金额。
     pub amount: Money,
+    /// 分录时间戳。
     pub at: UnixMillis,
+    /// 账户当前余额快照；未开户时为 `None`。
     pub balance: Option<WalletSnapshot>,
+    /// 该 `(account, request)` 已有的冻结状态。
     pub existing: Option<ExistingHold>,
+    /// 该密钥在限额窗口内的已消耗统计。
     pub spent: SpendSoFar,
 }
 
+/// 结算冻结记账的输入参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettleRequest<'a> {
+    /// 扣款账户标识。
     pub account: &'a AccountId,
+    /// 请求标识。
     pub request: &'a RequestId,
+    /// 本次实际结算金额。
     pub amount: Money,
+    /// 分录时间戳。
     pub at: UnixMillis,
+    /// 账户当前余额快照。
     pub balance: WalletSnapshot,
+    /// 该 `(account, request)` 已有的冻结状态。
     pub existing: Option<ExistingHold>,
 }
 
+/// 释放冻结记账的输入参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseRequest<'a> {
+    /// 扣款账户标识。
     pub account: &'a AccountId,
+    /// 请求标识。
     pub request: &'a RequestId,
+    /// 分录时间戳。
     pub at: UnixMillis,
+    /// 账户当前余额快照。
     pub balance: WalletSnapshot,
+    /// 该 `(account, request)` 已有的冻结状态。
     pub existing: Option<ExistingHold>,
 }
 

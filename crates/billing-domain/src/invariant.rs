@@ -6,47 +6,75 @@ use kernel::model::{AccountId, Currency, RequestId};
 /// 一个币种的钱包表合计。充值总额不在这里，由 `deposits_in` 从 `LedgerAccount::Funding` 的借方推导。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CurrencyFunds {
+    /// 币种。
     pub currency: Currency,
+    /// 所有账户可用余额合计（含负余额）。
     pub available: i128,
+    /// 所有账户冻结额合计。
     pub held: u64,
+    /// 该币种已确认收入合计。
     pub revenue: u64,
 }
 
 /// 钱包表里一个账户在一个币种上的一行：可用余额（可为负）和冻结额。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountFunds {
+    /// 账户标识。
     pub account: AccountId,
+    /// 币种。
     pub currency: Currency,
+    /// 账户当前可用余额（允许为负）。
     pub available: i64,
+    /// 账户当前冻结额。
     pub held: u64,
 }
 
+/// 账本与钱包表不变量校验发现的违规项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvariantViolation {
+    /// 某币种下分录借贷总额不相等。
     Unbalanced {
+        /// 违规币种。
         currency: Currency,
+        /// 借方总额。
         debits: u64,
+        /// 贷方总额。
         credits: u64,
     },
+    /// 某币种下钱包总额与充值总额不守恒。
     NotConserved {
+        /// 违规币种。
         currency: Currency,
     },
+    /// 汇总某币种金额时发生算术溢出。
     Overflow {
+        /// 溢出币种。
         currency: Currency,
     },
+    /// 输入的币种汇总列表中出现重复币种。
     RepeatedCurrency {
+        /// 重复出现的币种。
         currency: Currency,
     },
+    /// 输入的账户余额列表中出现重复的 `(account, currency)`。
     RepeatedAccount {
+        /// 重复出现的账户标识。
         account: AccountId,
+        /// 重复出现的币种。
         currency: Currency,
     },
+    /// 某账户在某币种上的钱包可用余额与分录重放结果不一致。
     AvailableMismatch {
+        /// 账户标识。
         account: AccountId,
+        /// 币种。
         currency: Currency,
     },
+    /// 某账户在某币种上的钱包冻结额与分录重放结果不一致。
     HeldMismatch {
+        /// 账户标识。
         account: AccountId,
+        /// 币种。
         currency: Currency,
     },
 }

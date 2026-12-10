@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+//! 计费钱包、模型价格表与未结束冻结扫描器的 Postgres 存储实现。
 
 mod error;
 mod prices;

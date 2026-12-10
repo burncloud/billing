@@ -19,30 +19,46 @@ pub fn check_funding_currency(currency: Currency) -> Result<(), FundingRejection
 /// 一个币种的余额行里和入账有关的列。`available` 允许为负，入账直接冲抵负余额，且保持 `available + held <= i64::MAX` 以免阻塞冻结退回或释放。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FundingRow {
+    /// 可用余额（允许为负，入账直接冲抵负余额）。
     pub available: i64,
+    /// 当前冻结中的金额。
     pub held: u64,
+    /// 累计已入账总额。
     pub deposited: u64,
 }
 
+/// 一次管理员入账记账请求及其上下文快照。
 #[derive(Debug, Clone, Copy)]
 pub struct CreditRequest<'a> {
+    /// 入账目标账户标识。
     pub account: &'a AccountId,
+    /// 入账幂等单号。
     pub credit: &'a CreditId,
+    /// 本次入账金额。
     pub amount: Money,
+    /// 账户当前币种的余额行快照；未开户时为 `None`。
     pub row: Option<FundingRow>,
+    /// 同一账户下该单号已记过的金额；首次入账为 `None`。
     pub existing: Option<Money>,
+    /// 入账分录时间戳。
     pub at: UnixMillis,
 }
 
+/// 首次入账生效后的记账结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreditApplied {
+    /// 更新后的余额行。
     pub row: FundingRow,
+    /// 本次入账产生的复式分录。
     pub entries: Vec<Entry>,
 }
 
+/// 入账判定的结果：新入账或幂等重放。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreditPosting {
+    /// 首次入账生效，需写入更新后的余额行与分录。
     Apply(CreditApplied),
+    /// 同一单号与相同金额已入账，不产生新分录。
     AlreadyApplied,
 }
 

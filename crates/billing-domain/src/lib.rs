@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+//! 计费领域纯逻辑：计价、开户与入账、冻结/结算/释放记账，以及账本不变量校验。
 
 mod funding;
 mod invariant;
