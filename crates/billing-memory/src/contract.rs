@@ -27,6 +27,7 @@ pub trait WalletContract: Wallet<Error = StorageFault> + Sync {
     /// 相加溢出时返回 `WalletError::Rejected(BillingRejection::Overflow)`。
     fn deposit(&self, account: &AccountId, amount: Money) -> Result<(), WalletError<StorageFault>>;
 
+    /// 返回钱包中已写入的全部复式分录。
     fn entries(&self) -> Vec<Entry>;
 
     /// 为 `(account, currency)` 建一行余额为 0 的记录，已存在就不动。
@@ -67,6 +68,7 @@ pub trait WalletContract: Wallet<Error = StorageFault> + Sync {
 
 /// 把 `Wallet` 返回的 future 跑完。
 pub trait DriveWallet {
+    /// 阻塞执行 `future` 并返回结果。
     fn run<T, F>(&self, future: F) -> T
     where
         F: Future<Output = T> + Send;

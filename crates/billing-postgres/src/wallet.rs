@@ -33,6 +33,7 @@ pub struct PostgresWallet<C> {
 }
 
 impl<C> PostgresWallet<C> {
+    /// 使用已连接的 Postgres 连接池与时钟构造钱包实例。
     #[must_use]
     pub fn new(pool: sqlx::PgPool, clock: C) -> Self {
         Self { pool, clock }

@@ -8,7 +8,9 @@ use crate::PostgresError;
 /// 账户在一个币种下的可用金额（含负余额，不截断为 0）和冻结中金额，读自 `balances` 的同一行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountBalances {
+    /// 当前可用余额（含负余额，不截断为 0）。
     pub available: SignedMoney,
+    /// 当前冻结中的金额。
     pub held: Money,
 }
 
@@ -30,6 +32,7 @@ impl PageSize {
         }
     }
 
+    /// 取出底层的单页条数值。
     #[must_use]
     pub fn get(self) -> u16 {
         self.0
@@ -40,22 +43,29 @@ impl PageSize {
 /// `at` 超过 `i64::MAX` 时下一页从最新一行开始；`id` 超过 `i64::MAX` 时同一毫秒的行都算更早。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LedgerCursor {
+    /// 游标所在行的分录时间戳。
     pub at: UnixMillis,
+    /// 游标所在行的数据库分录序号。
     pub id: u64,
 }
 
 /// 明细里的一行：一次请求的扣费，或一次入账。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerLine {
+    /// 该笔明细发生的时间戳。
     pub at: UnixMillis,
+    /// 关联的业务引用（请求号或入账单号）。
     pub reference: EntryRef,
+    /// 该笔明细的金额。
     pub amount: Money,
 }
 
 /// 一页明细，从新到旧。`next` 为 `None` 表示没有更早的行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerPage {
+    /// 当前页按从新到旧排列的明细行。
     pub lines: Vec<LedgerLine>,
+    /// 下一页游标；没有更早记录时为 `None`。
     pub next: Option<LedgerCursor>,
 }
 

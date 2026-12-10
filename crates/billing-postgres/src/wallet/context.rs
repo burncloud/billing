@@ -24,8 +24,11 @@ pub struct HoldSettlementContext {
 /// 扫描器在确认用量仍不可读时尝试释放冻结的原子结果：`Released` 已释放，`AlreadyFinalized` 已被并发结束，`AlreadyResolved` 已有已确认金额拒绝释放。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseIfUnreadable {
+    /// 已原子释放该笔冻结。
     Released,
+    /// 该笔冻结已被并发结算或释放。
     AlreadyFinalized,
+    /// 上下文中已写入确认结算金额，拒绝释放。
     AlreadyResolved,
 }
 const SELECT_CONTEXT_SQL: &str = "SELECT c.basis_id, c.resolved_currency, c.resolved_amount, b.channel AS basis_channel, b.model AS basis_model, b.price_version AS basis_price_version, b.customer AS basis_customer, b.at AS basis_at, b.cost_input_currency, b.cost_input, b.cost_cached_input_currency, b.cost_cached_input, b.cost_output_currency, b.cost_output, b.selling_input_currency, b.selling_input, b.selling_cached_input_currency, b.selling_cached_input, b.selling_output_currency, b.selling_output FROM hold_settlement_contexts c JOIN settlement_bases b ON b.id = c.basis_id WHERE c.account = $1 AND c.request = $2";

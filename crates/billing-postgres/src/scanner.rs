@@ -54,27 +54,45 @@ impl HoldUsageLookup for NoExternalUsageLookup {
 /// `LookupFailed` 外部/上下文查询失败，`ExpiredReleased` 超 24 小时读不到用量已释放，`ReleaseFailed` 释放失败。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanAlert {
+    /// 补结金额触达账户透支下限，冻结保持挂起等待充值后重试。
     SettleOverdraftExceeded {
+        /// 对应的未结束冻结记录。
         pending: PendingHold,
+        /// 本次尝试补结的金额。
         amount: Money,
+        /// 该冻结是否已超过 24 小时。
         overdue_24h: bool,
     },
+    /// 补结该笔冻结时发生失败。
     SettleFailed {
+        /// 对应的未结束冻结记录。
         pending: PendingHold,
+        /// 本次尝试补结的金额。
         amount: Money,
+        /// 失败原因描述。
         detail: String,
+        /// 该冻结是否已超过 24 小时。
         overdue_24h: bool,
     },
+    /// 查询该笔冻结的结算上下文或外部用量失败。
     LookupFailed {
+        /// 对应的未结束冻结记录。
         pending: PendingHold,
+        /// 失败原因描述。
         detail: String,
     },
+    /// 冻结超过 24 小时仍无法获取用量，已自动释放。
     ExpiredReleased {
+        /// 已释放的未结束冻结记录。
         pending: PendingHold,
+        /// 释放完成的时间戳。
         released_at: UnixMillis,
     },
+    /// 释放该笔冻结时发生失败。
     ReleaseFailed {
+        /// 对应的未结束冻结记录。
         pending: PendingHold,
+        /// 失败原因描述。
         detail: String,
     },
 }

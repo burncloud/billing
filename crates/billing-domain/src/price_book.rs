@@ -6,12 +6,16 @@ use kernel::model::{ModelId, Money};
 
 use crate::pricing::{ModelPrice, PricingError};
 
+/// 构造 [`PriceBook`] 时遇到重复的 `ModelId`。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DuplicateModel(pub ModelId);
 
+/// 按模型查价或计价失败。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PriceLookupError {
+    /// 价格表中没有对应模型。
     UnknownModel,
+    /// 计价乘法或加法发生溢出。
     Overflow,
 }
 
@@ -38,6 +42,7 @@ impl PriceBook {
         Ok(Self { prices })
     }
 
+    /// 按 `ModelId` 精确获取单价。
     #[must_use]
     pub fn get(&self, model: &ModelId) -> Option<&ModelPrice> {
         self.prices.get(model)

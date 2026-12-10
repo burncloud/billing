@@ -11,6 +11,7 @@ pub struct PostgresPrices {
 }
 
 impl PostgresPrices {
+    /// 使用已连接的 Postgres 连接池构造价格表读取器。
     #[must_use]
     pub fn new(pool: sqlx::PgPool) -> Self {
         Self { pool }
