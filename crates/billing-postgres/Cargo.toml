@@ -8,6 +8,7 @@ publish.workspace = true
 description = "BurnCloud 计费的 Postgres 钱包。"
 
 [dependencies]
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time"] }
 billing = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
 billing-domain = { path = "../billing-domain", version = "=0.6.0" }
 kernel = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
@@ -16,7 +17,6 @@ thiserror = "=2.0.21"
 
 [dev-dependencies]
 billing-memory = { path = "../billing-memory", version = "=0.6.0" }
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time"] }
 
 [lints]
 workspace = true
