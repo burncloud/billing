@@ -70,3 +70,9 @@ cargo test --locked --workspace --all-targets --all-features
   - **若必须回退旧二进制**：
     - 若部署已将迁移拆为独立任务、旧二进制启动不调用 `PostgresWallet::migrate()`：直接回退旧二进制即可，保留三个部分索引对旧查询完全无害，零数据丢失。
     - 若旧二进制启动必须调用 `PostgresWallet::migrate()`：仅可在停机维护窗口执行，并严格遵守以下顺序——**第一步（先封住所有重放入口）**：先停用、暂停或回退**全部**可能重放 `0009` 的迁移入口，不仅包括含 `0009` 的新版本应用实例，还包括独立迁移任务、`Job`/`CronJob`/`initContainer` 重试、CI/CD 发布流水线与部署钩子、自动拉起/扩缩容控制器等任何会运行含 `0009` 二进制并调用 `PostgresWallet::migrate()` 的入口，并检查 `pg_stat_activity` / `pg_locks` 确认当前无迁移会话运行或持有 `pg_advisory_lock`（否则删掉 `_sqlx_migrations` 的版本 `9` 记录后，仍存活或自动重试的迁移入口会立刻重放 `0009`、把索引与版本 `9` 再次写回，导致旧二进制继续触发 `VersionMissing(9)` 或在清理索引途中撞上 `42P07`）；**第二步**：在目标 schema 的非事务会话依次执行 `DROP INDEX CONCURRENTLY IF EXISTS entries_held_debit_by_account;`、`DROP INDEX CONCURRENTLY IF EXISTS entries_request_by_account;`、`DROP INDEX CONCURRENTLY IF EXISTS entries_credit_by_account;` 并核验当前 schema 的 `pg_indexes` 中三个索引均已删除；**第三步**：删除 `_sqlx_migrations` 中 `version = 9` 的记录并启动旧二进制，且在下次正式计划升级前保持所有含 `0009` 的迁移入口处于停用状态。**禁止**在未停用全部 `0009` 迁移入口或未删齐三个索引时删除 `_sqlx_migrations` 的版本 `9` 记录（未删齐索引会导致下次升级重跑不带 `IF NOT EXISTS` 的 `0009` 时因 `42P07` 持续失败）；**禁止**用升级前整库备份回档（会丢失升级后的充值、冻结与结算分录）。
+
+## 0012 账本只追加保护
+
+在 PostgreSQL 17 隔离库中验收。迁移保留已有数据，拒绝对 entries、credits、settlement_bases 执行 UPDATE、DELETE 和 TRUNCATE，SQLSTATE 为 55000。余额和冻结仍按原事务更新。历史差异须另行复核。保护不能替代角色隔离或外部存证。
+
+安排维护窗口，先备份并核对所有读写组件使用的迁移清单。仅识别 0011 的旧程序可能在 SQLx 检查已登记的版本 12 时拒绝启动。仍需使用旧组件的测试库应先按部署说明单独在一个事务中应用 0012 的 SQL，不写入 SQLx 迁移表。所有组件兼容后再由新版 PostgresWallet::migrate 正式登记。升级前检查目标 schema 与同名函数和触发器，禁止手工编辑迁移历史。不能在已登记 12 的库中直接回退到只识别 11 的程序。

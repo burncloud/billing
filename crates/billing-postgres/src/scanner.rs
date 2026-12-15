@@ -503,6 +503,8 @@ mod tests {
             assert_eq!(stored.as_ref().map(|c| &c.basis), Some(&bb));
             let higher = usd(huge.minor_units + 1);
             assert_unknown(&wl.settle(&ac, &rq, &hd, higher, &bb).await);
+            assert_unknown(&wl.release(&ac, &rq, &hd).await);
+            assert_eq!(ok(wl.held(&ac, &rq).await), usd(100));
             let sc = HoldScanner::new(&wl);
             let past = scan(&sc, 1_000 + EXPIRE_AGE_MILLIS + 10).await;
             assert_eq!(counts(&past), [1, 0, 0, 0, 1]);
