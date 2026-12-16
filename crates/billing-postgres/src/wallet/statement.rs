@@ -259,14 +259,16 @@ fn line_from_row(
 
 #[cfg(test)]
 mod tests {
+    use billing_memory::fixtures::{
+        account_id, credit_id, key_id, millis, request_id, signed_usd, usd,
+    };
+
     use std::future::Future;
 
     use billing::model::{EntryRef, HoldId};
     use billing::ports::Wallet;
     use billing_memory::{sample_basis, ManualClock};
-    use kernel::model::{
-        AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis,
-    };
+    use kernel::model::{AccountId, Currency, Money};
 
     use super::{AccountBalances, LedgerCursor, LedgerLine, LedgerPage, PageSize};
     use crate::testdb::{database_url, schema_pool};
@@ -293,28 +295,6 @@ mod tests {
         }
     }
 
-    fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
-    }
-
-    fn signed_usd(minor_units: i64) -> SignedMoney {
-        SignedMoney {
-            currency: Currency::Usd,
-            minor_units,
-        }
-    }
-
-    fn account(name: &str) -> AccountId {
-        AccountId(String::from(name))
-    }
-
-    fn request(name: &str) -> RequestId {
-        RequestId(String::from(name))
-    }
-
     fn size(value: u16) -> PageSize {
         match PageSize::new(value) {
             Some(size) => size,
@@ -329,31 +309,37 @@ mod tests {
     }
 
     fn at(pool: &sqlx::PgPool, now: u64) -> Wal {
-        PostgresWallet::new(pool.clone(), ManualClock::new(UnixMillis(now)))
+        PostgresWallet::new(pool.clone(), ManualClock::new(millis(now)))
     }
 
     async fn fund(wallet: &Wal, owner: &AccountId, credit: &str, amount: u64) {
         ok(wallet.open_account(owner, Currency::Usd).await);
-        let id = CreditId(String::from(credit));
+        let id = credit_id(credit);
         ok(wallet.credit(owner, &id, usd(amount)).await);
     }
 
     async fn freeze(wallet: &Wal, owner: &AccountId, name: &str, frozen: u64) -> HoldId {
-        let key = KeyId(String::from("ka"));
+        let key = key_id("ka");
         ok(wallet
-            .hold(owner, &request(name), &key, None, usd(frozen))
+            .hold(owner, &request_id(name), &key, None, usd(frozen))
             .await)
     }
 
     async fn spend(wallet: &Wal, owner: &AccountId, name: &str, frozen: u64, settled: u64) {
         let hold = freeze(wallet, owner, name, frozen).await;
         ok(wallet
-            .settle(owner, &request(name), &hold, usd(settled), &sample_basis())
+            .settle(
+                owner,
+                &request_id(name),
+                &hold,
+                usd(settled),
+                &sample_basis(),
+            )
             .await);
     }
 
     async fn sum(wallet: &Wal, owner: &AccountId, since: u64, until: u64) -> Money {
-        let (since, until) = (UnixMillis(since), UnixMillis(until));
+        let (since, until) = (millis(since), millis(until));
         ok(wallet
             .charged_between(owner, Currency::Usd, since, until)
             .await)
@@ -366,7 +352,7 @@ mod tests {
         after: Option<LedgerCursor>,
         rows: u16,
     ) -> LedgerPage {
-        let (since, until) = (UnixMillis(range.0), UnixMillis(range.1));
+        let (since, until) = (millis(range.0), millis(range.1));
         let size = size(rows);
         ok(wallet
             .ledger_page(owner, Currency::Usd, since, until, after, size)
@@ -391,22 +377,22 @@ mod tests {
 
     fn charge(at: u64, name: &str, amount: u64) -> LedgerLine {
         LedgerLine {
-            at: UnixMillis(at),
-            reference: EntryRef::Request(request(name)),
+            at: millis(at),
+            reference: EntryRef::Request(request_id(name)),
             amount: usd(amount),
         }
     }
 
     fn credit_line(at: u64, name: &str, amount: u64) -> LedgerLine {
         LedgerLine {
-            at: UnixMillis(at),
-            reference: EntryRef::Credit(CreditId(String::from(name))),
+            at: millis(at),
+            reference: EntryRef::Credit(credit_id(name)),
             amount: usd(amount),
         }
     }
 
     async fn scenario(pool: &sqlx::PgPool) -> (Wal, AccountId, AccountId) {
-        let (a, b) = (account("a"), account("b"));
+        let (a, b) = (account_id("a"), account_id("b"));
         let wallet = at(pool, 1);
         fund(&wallet, &a, "c-a", 1000).await;
         fund(&wallet, &b, "c-b", 500).await;
@@ -416,7 +402,7 @@ mod tests {
         freeze(&at(pool, 300), &a, "open", 10).await;
         let gone = at(pool, 400);
         let hold = freeze(&gone, &a, "gone", 10).await;
-        ok(gone.release(&a, &request("gone"), &hold).await);
+        ok(gone.release(&a, &request_id("gone"), &hold).await);
         spend(&at(pool, 500), &a, "r3", 25, 25).await;
         spend(&at(pool, 600), &a, "free", 5, 0).await;
         (wallet, a, b)
@@ -458,7 +444,7 @@ mod tests {
                 }
             );
             assert!(matches!(
-                balances(account("nobody")).await,
+                balances(account_id("nobody")).await,
                 Err(PostgresError::MissingBalance)
             ));
             assert!(matches!(
@@ -490,9 +476,12 @@ mod tests {
                 assert_eq!(sum(&wallet, &a, since, until).await, usd(total));
             }
             assert_eq!(sum(&wallet, &b, 0, u64::MAX).await, usd(7));
-            assert_eq!(sum(&wallet, &account("nobody"), 0, u64::MAX).await, usd(0));
+            assert_eq!(
+                sum(&wallet, &account_id("nobody"), 0, u64::MAX).await,
+                usd(0)
+            );
             let cny = wallet
-                .charged_between(&a, Currency::Cny, UnixMillis(0), UnixMillis(u64::MAX))
+                .charged_between(&a, Currency::Cny, millis(0), millis(u64::MAX))
                 .await;
             assert_eq!(ok(cny).minor_units, 0);
             let lines = charges_of(&wallet, &a).await;
@@ -506,7 +495,7 @@ mod tests {
         block(async {
             let pool = pool().await;
             let wallet = at(&pool, 1);
-            ok(wallet.open_account(&account("big"), Currency::Usd).await);
+            ok(wallet.open_account(&account_id("big"), Currency::Usd).await);
             for (index, name) in ["x", "y"].into_iter().enumerate() {
                 ok(sqlx::query(
                     "INSERT INTO holds (account, request, hold_key, currency, amount, state, created_at, hold_token) VALUES ('big', $1, 'k', 'usd', $2, 'settled', 0, $1)",
@@ -524,7 +513,7 @@ mod tests {
                 .execute(&pool)
                 .await);
             }
-            assert_eq!(sum(&wallet, &account("big"), 0, 10).await, usd(TOP * 2));
+            assert_eq!(sum(&wallet, &account_id("big"), 0, 10).await, usd(TOP * 2));
         });
     }
 
@@ -546,13 +535,13 @@ mod tests {
                 all_lines(&wallet, &b).await,
                 vec![charge(150, "r1", 7), credit_line(1, "c-b", 500)]
             );
-            assert_eq!(all_lines(&wallet, &account("nobody")).await, vec![]);
+            assert_eq!(all_lines(&wallet, &account_id("nobody")).await, vec![]);
             let cny = wallet
                 .ledger_page(
                     &a,
                     Currency::Cny,
-                    UnixMillis(0),
-                    UnixMillis(u64::MAX),
+                    millis(0),
+                    millis(u64::MAX),
                     None,
                     size(10),
                 )
@@ -589,7 +578,7 @@ mod tests {
             let Some(cursor) = first.next else {
                 panic!("first page must have a next cursor");
             };
-            assert_eq!(cursor.at, UnixMillis(200));
+            assert_eq!(cursor.at, millis(200));
             let second = page(&wallet, &a, range, Some(cursor), 2).await;
             assert_eq!(
                 second.lines,
@@ -666,7 +655,7 @@ mod tests {
         block(async {
             let pool = pool().await;
             let wallet = at(&pool, 1);
-            let (a, b, c) = (account("a"), account("b"), account("c"));
+            let (a, b, c) = (account_id("a"), account_id("b"), account_id("c"));
             for (owner, credit) in [(&a, "c-a"), (&b, "c-b"), (&c, "c-c")] {
                 fund(&wallet, owner, credit, 1000).await;
             }
@@ -710,7 +699,7 @@ mod tests {
         block(async {
             let pool = pool().await;
             let wallet = at(&pool, 1);
-            let (a, b) = (account("a"), account("b"));
+            let (a, b) = (account_id("a"), account_id("b"));
             fund(&wallet, &a, "c-a", 100).await;
             fund(&wallet, &b, "c-b", 100).await;
             for (now, owner, name, settled) in [
@@ -737,11 +726,11 @@ mod tests {
         block(async {
             let pool = pool().await;
             let wallet = at(&pool, 1);
-            let a = account("a");
+            let a = account_id("a");
             fund(&wallet, &a, "c-a", 100).await;
             pool.close().await;
             let closed = wallet
-                .charged_between(&a, Currency::Usd, UnixMillis(0), UnixMillis(10))
+                .charged_between(&a, Currency::Usd, millis(0), millis(10))
                 .await;
             assert!(closed.is_err());
             for (since, until) in [(5, 5), (6, 5), (TOP + 1, 0), (u64::MAX, u64::MAX)] {
@@ -763,7 +752,7 @@ mod tests {
         block(async {
             let pool = pool().await;
             let wallet = at(&pool, 1);
-            let a = account("a");
+            let a = account_id("a");
             fund(&wallet, &a, "c-a", 100).await;
             spend(&at(&pool, TOP), &a, "late", 10, 10).await;
             for (since, until, total) in [
@@ -776,10 +765,7 @@ mod tests {
                 assert_eq!(sum(&wallet, &a, since, until).await, usd(total));
             }
             let after = |at: u64, id: u64| {
-                let cursor = Some(LedgerCursor {
-                    at: UnixMillis(at),
-                    id,
-                });
+                let cursor = Some(LedgerCursor { at: millis(at), id });
                 let (wallet, a) = (&wallet, &a);
                 async move { page(wallet, a, (0, u64::MAX), cursor, 10).await.lines }
             };
@@ -796,7 +782,7 @@ mod tests {
         block(async {
             let pool = pool().await;
             let wallet = at(&pool, 1);
-            let owner = account("neg-stmt");
+            let owner = account_id("neg-stmt");
             fund(&wallet, &owner, "c-neg", 100).await;
             spend(&at(&pool, 200), &owner, "over", 40, 150).await;
             assert_eq!(

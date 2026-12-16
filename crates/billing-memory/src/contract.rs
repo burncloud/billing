@@ -1,3 +1,4 @@
+use crate::fixtures::{account_id, credit_id, key_id, millis, request_id, usd};
 use std::future::Future;
 use std::sync::{Arc, Barrier};
 use std::task::{Context, Poll, Waker};
@@ -13,9 +14,7 @@ use billing_domain::{
     check_ledger, deposits_in, request_held_flat, AccountFunds, CurrencyFunds, InvariantViolation,
     StorageFault,
 };
-use kernel::model::{
-    AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
-};
+use kernel::model::{AccountId, ChannelId, Currency, CustomerType, ModelId, Money, UnixMillis};
 
 /// 内存和以后的 Postgres 共用的钱包端口，外加测试钩子。
 pub trait WalletContract: Wallet<Error = StorageFault> + Sync {
@@ -122,9 +121,9 @@ where
 }
 
 fn missing_row_is_not_created<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
-    let account = AccountId(String::from("missing"));
-    let request = RequestId(String::from("missing-req"));
-    let key = KeyId(String::from("missing-key"));
+    let account = account_id("missing");
+    let request = request_id("missing-req");
+    let key = key_id("missing-key");
     let before = store.entries();
     let result = drive.run(Wallet::hold(store, &account, &request, &key, None, usd(1)));
     assert!(matches!(
@@ -140,10 +139,10 @@ fn missing_row_is_not_created<S: WalletContract, D: DriveWallet>(store: &S, driv
 }
 
 fn hold_settle_and_release_keep_the_books<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
-    let account = AccountId(String::from("main"));
-    let key = KeyId(String::from("main-key"));
-    let held = RequestId(String::from("hold-1"));
-    let released = RequestId(String::from("hold-2"));
+    let account = account_id("main");
+    let key = key_id("main-key");
+    let held = request_id("hold-1");
+    let released = request_id("hold-2");
     must(store.deposit(&account, usd(100)));
     let held_id = must(drive.run(Wallet::hold(store, &account, &held, &key, None, usd(40))));
     assert_eq!(available(store, drive, &account), 60);
@@ -218,11 +217,11 @@ fn repeated_terminal_calls_do_not_move_money<S: WalletContract, D: DriveWallet>(
     store: &S,
     drive: &D,
 ) {
-    let account = AccountId(String::from("repeat"));
-    let key = KeyId(String::from("repeat-key"));
-    let request = RequestId(String::from("repeat-req"));
+    let account = account_id("repeat");
+    let key = key_id("repeat-key");
+    let request = request_id("repeat-req");
     must(store.deposit(&account, usd(50)));
-    let request_id = must(drive.run(Wallet::hold(store, &account, &request, &key, None, usd(20))));
+    let hold_id = must(drive.run(Wallet::hold(store, &account, &request, &key, None, usd(20))));
     let again = drive.run(Wallet::hold(store, &account, &request, &key, None, usd(20)));
     assert!(matches!(
         again,
@@ -232,7 +231,7 @@ fn repeated_terminal_calls_do_not_move_money<S: WalletContract, D: DriveWallet>(
         store,
         &account,
         &request,
-        &request_id,
+        &hold_id,
         usd(20),
         &sample_basis(),
     )));
@@ -240,7 +239,7 @@ fn repeated_terminal_calls_do_not_move_money<S: WalletContract, D: DriveWallet>(
         store,
         &account,
         &request,
-        &request_id,
+        &hold_id,
         usd(20),
         &sample_basis(),
     ));
@@ -248,7 +247,7 @@ fn repeated_terminal_calls_do_not_move_money<S: WalletContract, D: DriveWallet>(
         settled,
         Err(WalletError::Rejected(BillingRejection::AlreadySettled))
     ));
-    let released = drive.run(Wallet::release(store, &account, &request, &request_id));
+    let released = drive.run(Wallet::release(store, &account, &request, &hold_id));
     assert!(matches!(
         released,
         Err(WalletError::Rejected(BillingRejection::AlreadySettled))
@@ -256,7 +255,7 @@ fn repeated_terminal_calls_do_not_move_money<S: WalletContract, D: DriveWallet>(
     assert_eq!(available(store, drive, &account), 30);
     assert_books(store);
 
-    let other = RequestId(String::from("repeat-release"));
+    let other = request_id("repeat-release");
     let other_id = must(drive.run(Wallet::hold(store, &account, &other, &key, None, usd(5))));
     must(drive.run(Wallet::release(store, &account, &other, &other_id)));
     let twice = drive.run(Wallet::release(store, &account, &other, &other_id));
@@ -280,14 +279,11 @@ fn repeated_terminal_calls_do_not_move_money<S: WalletContract, D: DriveWallet>(
 }
 
 fn cap_rejects_without_a_second_balance<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
-    let account = AccountId(String::from("cap"));
-    let key = KeyId(String::from("cap-key"));
-    let request = RequestId(String::from("cap-req"));
+    let account = account_id("cap");
+    let key = key_id("cap-key");
+    let request = request_id("cap-req");
     must(store.deposit(&account, usd(1_000)));
-    let cap = KeyCap {
-        since: UnixMillis(0),
-        limit: usd(100),
-    };
+    let cap = usd_cap(0, 100);
     let over = drive.run(Wallet::hold(
         store,
         &account,
@@ -314,12 +310,12 @@ fn cap_rejects_without_a_second_balance<S: WalletContract, D: DriveWallet>(store
 }
 
 fn settled_spend_respects_since<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
-    let account = AccountId(String::from("since"));
-    let key = KeyId(String::from("since-key"));
-    let settled = RequestId(String::from("since-settled"));
-    let blocked = RequestId(String::from("since-blocked"));
-    let allowed = RequestId(String::from("since-allowed"));
-    store.set_now(UnixMillis(10));
+    let account = account_id("since");
+    let key = key_id("since-key");
+    let settled = request_id("since-settled");
+    let blocked = request_id("since-blocked");
+    let allowed = request_id("since-allowed");
+    store.set_now(millis(10));
     must(store.deposit(&account, usd(200)));
     let settled_id = must(drive.run(Wallet::hold(store, &account, &settled, &key, None, usd(60))));
     must(drive.run(Wallet::settle(
@@ -330,16 +326,13 @@ fn settled_spend_respects_since<S: WalletContract, D: DriveWallet>(store: &S, dr
         usd(60),
         &sample_basis(),
     )));
-    let inside = must(drive.run(Wallet::spent(store, &key, Currency::Usd, UnixMillis(5))));
-    let outside = must(drive.run(Wallet::spent(store, &key, Currency::Usd, UnixMillis(20))));
-    let at_since = must(drive.run(Wallet::spent(store, &key, Currency::Usd, UnixMillis(10))));
+    let inside = must(drive.run(Wallet::spent(store, &key, Currency::Usd, millis(5))));
+    let outside = must(drive.run(Wallet::spent(store, &key, Currency::Usd, millis(20))));
+    let at_since = must(drive.run(Wallet::spent(store, &key, Currency::Usd, millis(10))));
     assert_eq!(inside.minor_units, 60);
     assert_eq!(at_since.minor_units, 60);
     assert_eq!(outside.minor_units, 0);
-    let tight = KeyCap {
-        since: UnixMillis(5),
-        limit: usd(100),
-    };
+    let tight = usd_cap(5, 100);
     let over = drive.run(Wallet::hold(
         store,
         &account,
@@ -352,10 +345,7 @@ fn settled_spend_respects_since<S: WalletContract, D: DriveWallet>(store: &S, dr
         over,
         Err(WalletError::Rejected(BillingRejection::LimitExceeded))
     ));
-    let wide = KeyCap {
-        since: UnixMillis(20),
-        limit: usd(100),
-    };
+    let wide = usd_cap(20, 100);
     must(drive.run(Wallet::hold(
         store,
         &account,
@@ -364,14 +354,12 @@ fn settled_spend_respects_since<S: WalletContract, D: DriveWallet>(store: &S, dr
         Some(wide),
         usd(50),
     )));
-    let with_hold_inside =
-        must(drive.run(Wallet::spent(store, &key, Currency::Usd, UnixMillis(5))));
-    let with_hold_outside =
-        must(drive.run(Wallet::spent(store, &key, Currency::Usd, UnixMillis(20))));
+    let with_hold_inside = must(drive.run(Wallet::spent(store, &key, Currency::Usd, millis(5))));
+    let with_hold_outside = must(drive.run(Wallet::spent(store, &key, Currency::Usd, millis(20))));
     assert_eq!(with_hold_inside.minor_units, 110);
     assert_eq!(with_hold_outside.minor_units, 50);
-    let other_key = KeyId(String::from("since-other-key"));
-    let other = RequestId(String::from("since-other"));
+    let other_key = key_id("since-other-key");
+    let other = request_id("since-other");
     must(drive.run(Wallet::hold(
         store,
         &account,
@@ -380,30 +368,25 @@ fn settled_spend_respects_since<S: WalletContract, D: DriveWallet>(store: &S, dr
         None,
         usd(30),
     )));
-    let after_other = must(drive.run(Wallet::spent(store, &key, Currency::Usd, UnixMillis(5))));
-    let other_spent = must(drive.run(Wallet::spent(
-        store,
-        &other_key,
-        Currency::Usd,
-        UnixMillis(5),
-    )));
+    let after_other = must(drive.run(Wallet::spent(store, &key, Currency::Usd, millis(5))));
+    let other_spent = must(drive.run(Wallet::spent(store, &other_key, Currency::Usd, millis(5))));
     assert_eq!(after_other.minor_units, 110);
     assert_eq!(other_spent.minor_units, 30);
     assert_books(store);
 }
 
 fn currencies_do_not_share_revenue<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
-    let account = AccountId(String::from("fx"));
-    let key = KeyId(String::from("fx-key"));
-    let request = RequestId(String::from("fx-req"));
+    let account = account_id("fx");
+    let key = key_id("fx-key");
+    let request = request_id("fx-req");
     must(store.deposit(&account, usd(80)));
     must(store.deposit(&account, cny(70)));
-    let request_id = must(drive.run(Wallet::hold(store, &account, &request, &key, None, usd(30))));
+    let hold_id = must(drive.run(Wallet::hold(store, &account, &request, &key, None, usd(30))));
     must(drive.run(Wallet::settle(
         store,
         &account,
         &request,
-        &request_id,
+        &hold_id,
         usd(30),
         &sample_basis(),
     )));
@@ -419,15 +402,12 @@ fn concurrent_holds_cannot_both_pass_one_cap<S: WalletContract, D: DriveWallet +
     store: &S,
     drive: &D,
 ) {
-    let account = AccountId(String::from("race-cap"));
-    let key = KeyId(String::from("race-key"));
-    let left = RequestId(String::from("race-left"));
-    let right = RequestId(String::from("race-right"));
+    let account = account_id("race-cap");
+    let key = key_id("race-key");
+    let left = request_id("race-left");
+    let right = request_id("race-right");
     must(store.deposit(&account, usd(1_000)));
-    let cap = KeyCap {
-        since: UnixMillis(0),
-        limit: usd(100),
-    };
+    let cap = usd_cap(0, 100);
     let (left_result, right_result) = race(
         || {
             drive.run(Wallet::hold(
@@ -468,9 +448,9 @@ fn concurrent_holds_cannot_share_one_request<S: WalletContract, D: DriveWallet +
     store: &S,
     drive: &D,
 ) {
-    let account = AccountId(String::from("race-req"));
-    let key = KeyId(String::from("race-req-key"));
-    let request = RequestId(String::from("same-request"));
+    let account = account_id("race-req");
+    let key = key_id("race-req-key");
+    let request = request_id("same-request");
     must(store.deposit(&account, usd(100)));
     let (left_result, right_result) = race(
         || drive.run(Wallet::hold(store, &account, &request, &key, None, usd(30))),
@@ -514,17 +494,14 @@ fn concurrent_accounts_share_one_key_cap<S: WalletContract, D: DriveWallet + Syn
     store: &S,
     drive: &D,
 ) {
-    let left_account = AccountId(String::from("race-cap-a"));
-    let right_account = AccountId(String::from("race-cap-b"));
-    let key = KeyId(String::from("race-shared-key"));
-    let left = RequestId(String::from("race-a"));
-    let right = RequestId(String::from("race-b"));
+    let left_account = account_id("race-cap-a");
+    let right_account = account_id("race-cap-b");
+    let key = key_id("race-shared-key");
+    let left = request_id("race-a");
+    let right = request_id("race-b");
     must(store.deposit(&left_account, usd(1_000)));
     must(store.deposit(&right_account, usd(1_000)));
-    let cap = KeyCap {
-        since: UnixMillis(0),
-        limit: usd(100),
-    };
+    let cap = usd_cap(0, 100);
     let (left_result, right_result) = race(
         || {
             drive.run(Wallet::hold(
@@ -566,22 +543,22 @@ fn concurrent_accounts_share_one_key_cap<S: WalletContract, D: DriveWallet + Syn
 }
 
 fn accounts_open_and_credits_apply_once<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
-    use billing_domain::{CreditId, Credited, FundingError, FundingRejection, Opened};
+    use billing_domain::{Credited, FundingError, FundingRejection, Opened};
 
-    let account = AccountId(String::from("fund"));
-    let request = RequestId(String::from("fund-req"));
-    let key = KeyId(String::from("fund-key"));
-    let first = CreditId(String::from("credit-1"));
+    let account = account_id("fund");
+    let request = request_id("fund-req");
+    let key = key_id("fund-key");
+    let first = credit_id("credit-1");
     assert!(matches!(
         drive.run(Wallet::hold(store, &account, &request, &key, None, usd(1))),
         Err(WalletError::Storage(StorageFault::MissingBalance))
     ));
     assert_eq!(
-        store.credit(&account, &CreditId(String::new()), usd(0)),
+        store.credit(&account, &credit_id(""), usd(0)),
         Err(FundingError::Rejected(FundingRejection::EmptyCreditId))
     );
     assert_eq!(
-        store.credit(&account, &CreditId(String::from("credit-zero")), usd(0)),
+        store.credit(&account, &credit_id("credit-zero"), usd(0)),
         Err(FundingError::Rejected(FundingRejection::ZeroAmount))
     );
     assert_eq!(
@@ -621,24 +598,20 @@ fn accounts_open_and_credits_apply_once<S: WalletContract, D: DriveWallet>(store
         Err(FundingError::Rejected(FundingRejection::ConflictingCredit))
     );
     assert_eq!(
-        store.credit(&account, &CreditId(String::from("credit-0")), usd(0)),
+        store.credit(&account, &credit_id("credit-0"), usd(0)),
         Err(FundingError::Rejected(FundingRejection::ZeroAmount))
     );
     assert_eq!(
-        store.credit(&account, &CreditId(String::new()), usd(1)),
+        store.credit(&account, &credit_id(""), usd(1)),
         Err(FundingError::Rejected(FundingRejection::EmptyCreditId))
     );
     assert_eq!(
-        store.credit(
-            &account,
-            &CreditId(String::from("credit-big")),
-            usd(u64::MAX)
-        ),
+        store.credit(&account, &credit_id("credit-big"), usd(u64::MAX)),
         Err(FundingError::Rejected(FundingRejection::Overflow))
     );
     must(drive.run(Wallet::hold(store, &account, &request, &key, None, usd(30))));
     assert_eq!(
-        store.credit(&account, &CreditId(String::from("credit-2")), usd(5)),
+        store.credit(&account, &credit_id("credit-2"), usd(5)),
         Ok(Credited::Applied)
     );
     assert_eq!(available(store, drive, &account), 75);
@@ -651,7 +624,7 @@ fn accounts_open_and_credits_apply_once<S: WalletContract, D: DriveWallet>(store
         Opened::AlreadyOpen
     );
     assert_eq!(available(store, drive, &account), 75);
-    let other = AccountId(String::from("fund-other"));
+    let other = account_id("fund-other");
     assert_eq!(
         must(store.open_account(&other, Currency::Usd)),
         Opened::Created
@@ -668,10 +641,10 @@ fn only_usd_accounts_are_opened_and_funded<S: WalletContract, D: DriveWallet>(
     store: &S,
     drive: &D,
 ) {
-    use billing_domain::{CreditId, Credited, FundingError, FundingRejection, Opened};
+    use billing_domain::{Credited, FundingError, FundingRejection, Opened};
 
-    let account = AccountId(String::from("usd-only"));
-    let first = CreditId(String::from("credit-1"));
+    let account = account_id("usd-only");
+    let first = credit_id("credit-1");
     let unsupported = FundingRejection::UnsupportedCurrency;
     assert_eq!(
         store.open_account(&account, Currency::Cny),
@@ -694,7 +667,7 @@ fn only_usd_accounts_are_opened_and_funded<S: WalletContract, D: DriveWallet>(
         Err(FundingError::Rejected(unsupported))
     );
     assert_eq!(
-        store.credit(&account, &CreditId(String::from("credit-cny")), cny(5)),
+        store.credit(&account, &credit_id("credit-cny"), cny(5)),
         Err(FundingError::Rejected(unsupported))
     );
     assert_eq!(available(store, drive, &account), 100);
@@ -716,7 +689,7 @@ fn credit_pair(
             key: None,
             direction: Direction::Debit,
             amount: usd(minor),
-            at: UnixMillis(at),
+            at: millis(at),
             basis: None,
         },
         Entry {
@@ -725,24 +698,24 @@ fn credit_pair(
             key: None,
             direction: Direction::Credit,
             amount: usd(minor),
-            at: UnixMillis(at),
+            at: millis(at),
             basis: None,
         },
     ]
 }
 
 fn credits_write_one_ledger_pair_once<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
-    use billing_domain::{CreditId, Credited, FundingError, FundingRejection};
+    use billing_domain::{Credited, FundingError, FundingRejection};
 
-    let account = AccountId(String::from("ledger"));
-    let other = AccountId(String::from("ledger-other"));
-    let first = CreditId(String::from("ledger-1"));
+    let account = account_id("ledger");
+    let other = account_id("ledger-other");
+    let first = credit_id("ledger-1");
     must(store.open_account(&account, Currency::Usd));
     must(store.open_account(&other, Currency::Usd));
     assert_eq!(store.entries().len(), 0);
     assert!(store.credit(&account, &first, usd(0)).is_err());
     assert_eq!(store.entries().len(), 0);
-    store.set_now(UnixMillis(500));
+    store.set_now(millis(500));
     assert_eq!(
         store.credit(&account, &first, usd(100)),
         Ok(Credited::Applied)
@@ -751,7 +724,7 @@ fn credits_write_one_ledger_pair_once<S: WalletContract, D: DriveWallet>(store: 
     assert_eq!(store.entries(), expected);
     assert_books(store);
 
-    store.set_now(UnixMillis(600));
+    store.set_now(millis(600));
     assert_eq!(
         store.credit(&account, &first, usd(100)),
         Ok(Credited::AlreadyApplied)
@@ -768,15 +741,11 @@ fn credits_write_one_ledger_pair_once<S: WalletContract, D: DriveWallet>(store: 
         ))
     );
     assert_eq!(
-        store.credit(&account, &CreditId(String::new()), usd(1)),
+        store.credit(&account, &credit_id(""), usd(1)),
         Err(FundingError::Rejected(FundingRejection::EmptyCreditId))
     );
     assert_eq!(
-        store.credit(
-            &account,
-            &CreditId(String::from("ledger-big")),
-            usd(u64::MAX)
-        ),
+        store.credit(&account, &credit_id("ledger-big"), usd(u64::MAX)),
         Err(FundingError::Rejected(FundingRejection::Overflow))
     );
     assert_eq!(store.entries(), expected);
@@ -788,14 +757,14 @@ fn credits_write_one_ledger_pair_once<S: WalletContract, D: DriveWallet>(store: 
     assert_eq!(must(deposits_in(&store.entries(), Currency::Usd)), 130);
     assert_books(store);
 
-    let request = RequestId(String::from("ledger-req"));
-    let key = KeyId(String::from("ledger-key"));
-    let request_id = must(drive.run(Wallet::hold(store, &account, &request, &key, None, usd(40))));
+    let request = request_id("ledger-req");
+    let key = key_id("ledger-key");
+    let hold_id = must(drive.run(Wallet::hold(store, &account, &request, &key, None, usd(40))));
     must(drive.run(Wallet::settle(
         store,
         &account,
         &request,
-        &request_id,
+        &hold_id,
         usd(25),
         &sample_basis(),
     )));
@@ -810,13 +779,13 @@ fn credits_write_one_ledger_pair_once<S: WalletContract, D: DriveWallet>(store: 
 }
 
 fn deposits_and_credits_share_the_ledger<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
-    use billing_domain::{CreditId, Credited};
+    use billing_domain::Credited;
 
-    let account = AccountId(String::from("shared"));
+    let account = account_id("shared");
     must(store.deposit(&account, usd(10)));
     must(store.deposit(&account, cny(4)));
     assert_eq!(
-        store.credit(&account, &CreditId(String::from("shared-1")), usd(5)),
+        store.credit(&account, &credit_id("shared-1"), usd(5)),
         Ok(Credited::Applied)
     );
     let entries = store.entries();
@@ -830,17 +799,17 @@ fn deposits_and_credits_share_the_ledger<S: WalletContract, D: DriveWallet>(stor
 fn open_holds_keep_saved_ids_in_order<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
     use billing_domain::PendingHold;
 
-    let key = KeyId(String::from("list-key"));
-    let alpha = AccountId(String::from("a"));
-    let beta = AccountId(String::from("b"));
+    let key = key_id("list-key");
+    let alpha = account_id("a");
+    let beta = account_id("b");
     must(store.deposit(&alpha, usd(200)));
     must(store.deposit(&beta, usd(200)));
     let hold_at = |account: &AccountId, name: &str, at: u64, amount: u64| {
-        store.set_now(UnixMillis(at));
+        store.set_now(millis(at));
         must(drive.run(Wallet::hold(
             store,
             account,
-            &RequestId(String::from(name)),
+            &request_id(name),
             &key,
             None,
             usd(amount),
@@ -854,7 +823,7 @@ fn open_holds_keep_saved_ids_in_order<S: WalletContract, D: DriveWallet>(store: 
     let edge = hold_at(&alpha, "edge", 150, 10);
     let _later = hold_at(&alpha, "z", 200, 10);
     let open_before =
-        |cutoff: u64| must(drive.run(Wallet::open_holds_created_before(store, UnixMillis(cutoff))));
+        |cutoff: u64| must(drive.run(Wallet::open_holds_created_before(store, millis(cutoff))));
     assert_eq!(open_before(50), []);
     let oldest = open_before(51);
     assert_eq!(oldest.len(), 1);
@@ -862,13 +831,13 @@ fn open_holds_keep_saved_ids_in_order<S: WalletContract, D: DriveWallet>(store: 
     must(drive.run(Wallet::release(
         store,
         &beta,
-        &RequestId(String::from("released")),
+        &request_id("released"),
         &released,
     )));
     must(drive.run(Wallet::settle(
         store,
         &alpha,
-        &RequestId(String::from("settled")),
+        &request_id("settled"),
         &settled,
         usd(10),
         &sample_basis(),
@@ -878,10 +847,10 @@ fn open_holds_keep_saved_ids_in_order<S: WalletContract, D: DriveWallet>(store: 
         |account: &AccountId, request: &str, hold: HoldId, amount: u64, at: u64| PendingHold {
             hold,
             account: account.clone(),
-            request: RequestId(String::from(request)),
+            request: request_id(request),
             key: key.clone(),
             amount: usd(amount),
-            created_at: UnixMillis(at),
+            created_at: millis(at),
         };
     let listed = open_before(150);
     assert_eq!(
@@ -895,7 +864,7 @@ fn open_holds_keep_saved_ids_in_order<S: WalletContract, D: DriveWallet>(store: 
     let with_edge = open_before(151);
     assert_eq!(with_edge.len(), listed.len() + 1);
     assert_eq!(with_edge[3].hold, edge);
-    assert_eq!(with_edge[3].created_at, UnixMillis(150));
+    assert_eq!(with_edge[3].created_at, millis(150));
     finish_open_holds(store, drive, &listed);
 }
 
@@ -929,7 +898,7 @@ fn finish_open_holds<S: WalletContract, D: DriveWallet>(
         after_release.as_slice()
     );
     assert_eq!(must(store.funds(Currency::Usd)).revenue, revenue + 12);
-    let pending = must(drive.run(Wallet::open_holds_created_before(store, UnixMillis(201))));
+    let pending = must(drive.run(Wallet::open_holds_created_before(store, millis(201))));
     assert_eq!(pending.len(), 3);
     assert_eq!(pending[0].hold, listed[2].hold);
     must(drive.run(Wallet::release(
@@ -938,17 +907,17 @@ fn finish_open_holds<S: WalletContract, D: DriveWallet>(
         &pending[0].request,
         &pending[0].hold,
     )));
-    let still = must(drive.run(Wallet::open_holds_created_before(store, UnixMillis(201))));
+    let still = must(drive.run(Wallet::open_holds_created_before(store, millis(201))));
     assert_eq!(still.len(), 2);
-    assert_eq!(still[0].created_at, UnixMillis(150));
-    assert_eq!(still[1].created_at, UnixMillis(200));
+    assert_eq!(still[0].created_at, millis(150));
+    assert_eq!(still[1].created_at, millis(200));
     assert_books(store);
 }
 
 fn hold_token_matches_only_its_open_hold<S: WalletContract, D: DriveWallet>(store: &S, drive: &D) {
-    let account = AccountId(String::from("token"));
-    let key = KeyId(String::from("token-key"));
-    let request = RequestId(String::from("token-req"));
+    let account = account_id("token");
+    let key = key_id("token-key");
+    let request = request_id("token-req");
     let wrong = HoldId(String::from("not-this-hold"));
     must(store.deposit(&account, usd(100)));
     let missing = drive.run(Wallet::release(store, &account, &request, &wrong));
@@ -973,7 +942,7 @@ fn hold_token_matches_only_its_open_hold<S: WalletContract, D: DriveWallet>(stor
     ));
     assert_eq!(available(store, drive, &account), 100);
     let id = must(drive.run(Wallet::hold(store, &account, &request, &key, None, usd(40))));
-    let other = RequestId(String::from("token-other"));
+    let other = request_id("token-other");
     let other_id = must(drive.run(Wallet::hold(store, &account, &other, &key, None, usd(10))));
     assert_ne!(id, other_id);
     let blocked = drive.run(Wallet::release(store, &account, &request, &wrong));
@@ -1033,9 +1002,9 @@ fn settle_rejects_non_usd_and_mixed_currency_basis<S: WalletContract, D: DriveWa
     store: &S,
     drive: &D,
 ) {
-    let account = AccountId(String::from("basis-ccy"));
-    let key = KeyId(String::from("basis-ccy-key"));
-    let request = RequestId(String::from("basis-ccy-req"));
+    let account = account_id("basis-ccy");
+    let key = key_id("basis-ccy-key");
+    let request = request_id("basis-ccy-req");
     must(store.deposit(&account, usd(100)));
     let hold_id = must(drive.run(Wallet::hold(store, &account, &request, &key, None, usd(40))));
     let before = store.entries().len();
@@ -1099,10 +1068,10 @@ fn settle_rejects_basis_overflow_consistently<S: WalletContract, D: DriveWallet>
     const MAX_I64: u64 = 9_223_372_036_854_775_807;
     const PAST_I64: u64 = 9_223_372_036_854_775_808;
 
-    let account = AccountId(String::from("basis-ovf"));
-    let key = KeyId(String::from("basis-ovf-key"));
-    let edge_req = RequestId(String::from("basis-edge"));
-    let over_req = RequestId(String::from("basis-over"));
+    let account = account_id("basis-ovf");
+    let key = key_id("basis-ovf-key");
+    let edge_req = request_id("basis-edge");
+    let over_req = request_id("basis-over");
     must(store.deposit(&account, usd(100)));
     let edge_hold = must(drive.run(Wallet::hold(
         store,
@@ -1121,7 +1090,7 @@ fn settle_rejects_basis_overflow_consistently<S: WalletContract, D: DriveWallet>
         usd(40),
     )));
     let mut edge = sample_basis();
-    edge.at = UnixMillis(MAX_I64);
+    edge.at = millis(MAX_I64);
     edge.cost.input.minor_units = MAX_I64;
     edge.cost.cached_input.minor_units = MAX_I64;
     edge.cost.output.minor_units = MAX_I64;
@@ -1143,7 +1112,7 @@ fn settle_rejects_basis_overflow_consistently<S: WalletContract, D: DriveWallet>
         .any(|entry| entry.reference == recorded && entry.basis.as_ref() == Some(&edge)));
     let before = store.entries().len();
     let mutators: [fn(&mut PricingBasis); 7] = [
-        |basis| basis.at = UnixMillis(PAST_I64),
+        |basis| basis.at = millis(PAST_I64),
         |basis| basis.cost.input.minor_units = PAST_I64,
         |basis| basis.cost.cached_input.minor_units = PAST_I64,
         |basis| basis.cost.output.minor_units = PAST_I64,
@@ -1243,17 +1212,17 @@ fn over_hold_settlement_allows_small_overdraft_and_recovers_after_credit<
     store: &S,
     drive: &D,
 ) {
-    use billing_domain::{CreditId, Credited};
+    use billing_domain::Credited;
 
-    let account = AccountId(String::from("overdraft"));
-    let key = KeyId(String::from("overdraft-key"));
-    let first = RequestId(String::from("overdraft-1"));
-    let blocked = RequestId(String::from("overdraft-blocked"));
-    let blocked_zero = RequestId(String::from("overdraft-blocked-zero"));
-    let recovered = RequestId(String::from("overdraft-recovered"));
+    let account = account_id("overdraft");
+    let key = key_id("overdraft-key");
+    let first = request_id("overdraft-1");
+    let blocked = request_id("overdraft-blocked");
+    let blocked_zero = request_id("overdraft-blocked-zero");
+    let recovered = request_id("overdraft-recovered");
     must(store.open_account(&account, Currency::Usd));
     assert_eq!(
-        store.credit(&account, &CreditId(String::from("od-open")), usd(100)),
+        store.credit(&account, &credit_id("od-open"), usd(100)),
         Ok(Credited::Applied)
     );
     let hold_id = must(drive.run(Wallet::hold(store, &account, &first, &key, None, usd(40))));
@@ -1278,7 +1247,7 @@ fn over_hold_settlement_allows_small_overdraft_and_recovers_after_credit<
     }
 
     assert_eq!(
-        store.credit(&account, &CreditId(String::from("od-part")), usd(30)),
+        store.credit(&account, &credit_id("od-part"), usd(30)),
         Ok(Credited::Applied)
     );
     assert_eq!(available(store, drive, &account), -20);
@@ -1288,7 +1257,7 @@ fn over_hold_settlement_allows_small_overdraft_and_recovers_after_credit<
     ));
 
     assert_eq!(
-        store.credit(&account, &CreditId(String::from("od-full")), usd(70)),
+        store.credit(&account, &credit_id("od-full"), usd(70)),
         Ok(Credited::Applied)
     );
     assert_eq!(available(store, drive, &account), 50);
@@ -1310,14 +1279,14 @@ fn overdraft_limit_exceeded_keeps_hold_open_until_credit<S: WalletContract, D: D
     store: &S,
     drive: &D,
 ) {
-    use billing_domain::{CreditId, Credited};
+    use billing_domain::Credited;
 
-    let account = AccountId(String::from("overdraft-cap"));
-    let key = KeyId(String::from("overdraft-cap-key"));
-    let request = RequestId(String::from("overdraft-cap-req"));
+    let account = account_id("overdraft-cap");
+    let key = key_id("overdraft-cap-key");
+    let request = request_id("overdraft-cap-req");
     must(store.open_account(&account, Currency::Usd));
     assert_eq!(
-        store.credit(&account, &CreditId(String::from("cap-open")), usd(100)),
+        store.credit(&account, &credit_id("cap-open"), usd(100)),
         Ok(Credited::Applied)
     );
     let hold_id = must(drive.run(Wallet::hold(
@@ -1353,7 +1322,7 @@ fn overdraft_limit_exceeded_keeps_hold_open_until_credit<S: WalletContract, D: D
     assert_eq!(available(store, drive, &account), 0);
 
     assert_eq!(
-        store.credit(&account, &CreditId(String::from("cap-topup")), usd(1)),
+        store.credit(&account, &credit_id("cap-topup"), usd(1)),
         Ok(Credited::Applied)
     );
     assert_eq!(available(store, drive, &account), 1);
@@ -1377,15 +1346,12 @@ fn over_hold_settlement_counts_toward_key_spent_and_blocks_next_cap_hold<
     store: &S,
     drive: &D,
 ) {
-    let account = AccountId(String::from("overdraft-keycap"));
-    let key = KeyId(String::from("overdraft-keycap-key"));
-    let first = RequestId(String::from("overdraft-keycap-1"));
-    let second = RequestId(String::from("overdraft-keycap-2"));
+    let account = account_id("overdraft-keycap");
+    let key = key_id("overdraft-keycap-key");
+    let first = request_id("overdraft-keycap-1");
+    let second = request_id("overdraft-keycap-2");
     must(store.deposit(&account, usd(1_000)));
-    let cap = KeyCap {
-        since: UnixMillis(0),
-        limit: usd(100),
-    };
+    let cap = usd_cap(0, 100);
     let hold_id = must(drive.run(Wallet::hold(
         store,
         &account,
@@ -1404,7 +1370,7 @@ fn over_hold_settlement_counts_toward_key_spent_and_blocks_next_cap_hold<
     )));
     assert_eq!(available(store, drive, &account), 850);
     assert_eq!(
-        must(drive.run(Wallet::spent(store, &key, Currency::Usd, UnixMillis(0)))),
+        must(drive.run(Wallet::spent(store, &key, Currency::Usd, millis(0)))),
         usd(150)
     );
     let blocked = drive.run(Wallet::hold(
@@ -1422,10 +1388,10 @@ fn over_hold_settlement_counts_toward_key_spent_and_blocks_next_cap_hold<
     assert_books(store);
 }
 
-fn usd(minor_units: u64) -> Money {
-    Money {
-        currency: Currency::Usd,
-        minor_units,
+fn usd_cap(since: u64, limit: u64) -> KeyCap {
+    KeyCap {
+        since: millis(since),
+        limit: usd(limit),
     }
 }
 
@@ -1468,20 +1434,20 @@ pub fn sample_basis() -> PricingBasis {
             output: usd(420),
         },
         customer: CustomerType::Quality,
-        at: UnixMillis(9),
+        at: millis(9),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{run_wallet_contract, usd, DriveWallet, PollReady};
+    use crate::fixtures::{account_id, credit_id, millis};
     use crate::{ManualClock, MemoryWallet};
-    use kernel::model::UnixMillis;
 
     #[test]
     fn memory_wallet_matches_the_contract() {
         run_wallet_contract(
-            || MemoryWallet::new(ManualClock::new(UnixMillis(0))),
+            || MemoryWallet::new(ManualClock::new(millis(0))),
             &PollReady,
         );
     }
@@ -1490,38 +1456,23 @@ mod tests {
     fn memory_funding_trait_rejects_before_open() {
         use billing::ports::Funding;
         use billing_domain::{Credited, FundingError, FundingRejection, Opened};
-        use kernel::model::{AccountId, CreditId, Currency};
+        use kernel::model::Currency;
 
-        let wallet = MemoryWallet::new(ManualClock::new(UnixMillis(0)));
-        let account = AccountId(String::from("trait"));
-        let empty = PollReady.run(Funding::credit(
-            &wallet,
-            &account,
-            &CreditId(String::new()),
-            usd(0),
-        ));
+        let wallet = MemoryWallet::new(ManualClock::new(millis(0)));
+        let account = account_id("trait");
+        let empty = PollReady.run(Funding::credit(&wallet, &account, &credit_id(""), usd(0)));
         assert_eq!(
             empty,
             Err(FundingError::Rejected(FundingRejection::EmptyCreditId))
         );
-        let zero = PollReady.run(Funding::credit(
-            &wallet,
-            &account,
-            &CreditId(String::from("z")),
-            usd(0),
-        ));
+        let zero = PollReady.run(Funding::credit(&wallet, &account, &credit_id("z"), usd(0)));
         assert_eq!(
             zero,
             Err(FundingError::Rejected(FundingRejection::ZeroAmount))
         );
         let opened = PollReady.run(Funding::open_account(&wallet, &account, Currency::Usd));
         assert_eq!(opened, Ok(Opened::Created));
-        let applied = PollReady.run(Funding::credit(
-            &wallet,
-            &account,
-            &CreditId(String::from("c")),
-            usd(4),
-        ));
+        let applied = PollReady.run(Funding::credit(&wallet, &account, &credit_id("c"), usd(4)));
         assert_eq!(applied, Ok(Credited::Applied));
     }
 }

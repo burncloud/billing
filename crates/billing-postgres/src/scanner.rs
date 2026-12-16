@@ -311,6 +311,10 @@ impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
 }
 #[cfg(test)]
 mod tests {
+    use billing_memory::fixtures::{
+        account_id, credit_id, key_id, millis, request_id, signed_usd, usd,
+    };
+
     use std::collections::BTreeMap;
     use std::future::Future;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -323,9 +327,7 @@ mod tests {
     };
     use billing::ports::Wallet;
     use billing_memory::{sample_basis, ManualClock};
-    use kernel::model::{
-        AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis,
-    };
+    use kernel::model::{AccountId, Currency, KeyId, RequestId, SignedMoney};
 
     use super::{
         HoldScanner, HoldUsageLookup, ResolvedHoldUsage, ScanAlert, ScanReport,
@@ -340,18 +342,6 @@ mod tests {
     }
     fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
         result.unwrap_or_else(|error| panic!("{error:?}"))
-    }
-    const fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
-    }
-    const fn signed_usd(minor_units: i64) -> SignedMoney {
-        SignedMoney {
-            currency: Currency::Usd,
-            minor_units,
-        }
     }
     fn basis_v(version: &str) -> PricingBasis {
         let mut basis = sample_basis();
@@ -378,11 +368,11 @@ mod tests {
     ) -> (PostgresWallet<ManualClock>, AccountId, KeyId) {
         let pool = schema_pool_with(&database_url(), max).await;
         ok(PostgresWallet::<ManualClock>::migrate(&pool).await);
-        let wl = PostgresWallet::new(pool, ManualClock::new(UnixMillis(now)));
-        let ac = AccountId(acc.into());
+        let wl = PostgresWallet::new(pool, ManualClock::new(millis(now)));
+        let ac = account_id(acc);
         ok(wl.open_account(&ac, Currency::Usd).await);
-        ok(wl.credit(&ac, &CreditId("c-1".into()), usd(credit)).await);
-        (wl, ac, KeyId("scan-key".into()))
+        ok(wl.credit(&ac, &credit_id("c-1"), usd(credit)).await);
+        (wl, ac, key_id("scan-key"))
     }
     const fn counts(rep: &ScanReport) -> [usize; 5] {
         let (sc, st) = (rep.scanned, rep.settled);
@@ -394,7 +384,7 @@ mod tests {
         [sc, st, zu, ex, kp]
     }
     async fn scan<L: HoldUsageLookup>(sc: &HoldScanner<'_, ManualClock, L>, at: u64) -> ScanReport {
-        ok(sc.scan_once(UnixMillis(at)).await)
+        ok(sc.scan_once(millis(at)).await)
     }
     async fn bal(wl: &PostgresWallet<ManualClock>, ac: &AccountId) -> SignedMoney {
         ok(wl.balance(ac, Currency::Usd).await)
@@ -406,7 +396,7 @@ mod tests {
         name: &str,
         amount: u64,
     ) -> RequestId {
-        let rq = RequestId(name.into());
+        let rq = request_id(name);
         let hd = ok(wl.hold(ac, &rq, ky, None, usd(amount)).await);
         ok(wl.save_hold_basis(ac, &rq, &hd, &sample_basis()).await);
         rq
@@ -455,7 +445,7 @@ mod tests {
         block(async {
             assert_eq!(DEFAULT_SCAN_INTERVAL.as_secs(), 600);
             let (wl, ac, ky) = funded_wallet(1_000, "scan-settle", 100, 1).await;
-            let rq = RequestId("req-1h".into());
+            let rq = request_id("req-1h");
             let hd = ok(wl.hold(&ac, &rq, &ky, None, usd(100)).await);
             ok(wl
                 .record_hold_settlement(&ac, &rq, &hd, usd(130), &sample_basis())
@@ -479,7 +469,7 @@ mod tests {
             assert!(matches!(
                 exp.alerts.as_slice(),
                 [ScanAlert::ExpiredReleased { released_at, .. }]
-                    if *released_at == UnixMillis(exp_at)
+                    if *released_at == millis(exp_at)
             ));
             assert_eq!(bal(&w2, &a2).await, signed_usd(80));
         });
@@ -488,7 +478,7 @@ mod tests {
     fn scanner_keeps_overdrafted_settle_unfinished_past_24h_and_settles_after_credit() {
         block(async {
             let (wl, ac, ky) = funded_wallet(1_000, "scan-overdraft", 100, 1).await;
-            let rq = RequestId("req-od".into());
+            let rq = request_id("req-od");
             let hd = ok(wl.hold(&ac, &rq, &ky, None, usd(100)).await);
             let (ba, bb) = (basis_v("v-saved"), basis_v("v-actual"));
             ok(wl.save_hold_basis(&ac, &rq, &hd, &ba).await);
@@ -514,7 +504,7 @@ mod tests {
                     if *amount == huge
             ));
             assert_eq!(ok(wl.held(&ac, &rq).await), usd(100));
-            ok(wl.credit(&ac, &CreditId("c-topup".into()), usd(5)).await);
+            ok(wl.credit(&ac, &credit_id("c-topup"), usd(5)).await);
             let retried = scan(&sc, 1_000 + EXPIRE_AGE_MILLIS + 600_010).await;
             assert_eq!((retried.settled, retried.alerts), (1, Vec::new()));
             assert_eq!(bal(&wl, &ac).await, signed_usd(-5_000_000_000));
@@ -542,8 +532,8 @@ mod tests {
             assert_eq!(bal(&wl, &ac).await, signed_usd(200));
             assert_eq!(ok(wl.held(&ac, &r3).await), usd(30));
             let (wc, a2, k2) = funded_wallet(4_000, "scan-race", 500, 1).await;
-            let r1 = RequestId("req-resolved".into());
-            let r2 = RequestId("req-closed".into());
+            let r1 = request_id("req-resolved");
+            let r2 = request_id("req-closed");
             let h1 = ok(wc.hold(&a2, &r1, &k2, None, usd(50)).await);
             let h2 = ok(wc.hold(&a2, &r2, &k2, None, usd(50)).await);
             let (ba, bb) = (basis_v("v-a"), basis_v("v-b"));
@@ -571,7 +561,7 @@ mod tests {
             let wl = Arc::new(wl);
             let entered = Arc::new(AtomicBool::new(false));
             let release = Arc::new(AtomicBool::new(false));
-            let now = UnixMillis(5_000 + EXPIRE_AGE_MILLIS + 10);
+            let now = millis(5_000 + EXPIRE_AGE_MILLIS + 10);
             let w_pos = Arc::clone(&wl);
             let lk = BlockingLookup {
                 entered: Arc::clone(&entered),
