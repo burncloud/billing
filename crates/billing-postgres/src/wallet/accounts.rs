@@ -213,15 +213,19 @@ fn credit_storage(error: sqlx::Error) -> FundingError<PostgresError> {
 
 #[cfg(test)]
 mod tests {
+    use billing_memory::fixtures::{
+        account_id, credit_id, key_id, millis, request_id, signed_usd, usd,
+    };
+
     use std::future::Future;
     use std::sync::Arc;
     use std::time::Duration;
 
     use billing::errors::{BillingRejection, WalletError};
     use billing::ports::Wallet;
-    use billing_domain::{CreditId, Credited, FundingError, FundingRejection, Opened};
+    use billing_domain::{Credited, FundingError, FundingRejection, Opened};
     use billing_memory::ManualClock;
-    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
+    use kernel::model::Currency;
     use sqlx::Row;
 
     use super::super::{migrations, run_migrations};
@@ -253,17 +257,10 @@ mod tests {
         }
     }
 
-    fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
-    }
-
     async fn wallet(now: u64) -> PostgresWallet<ManualClock> {
         let pool = schema_pool(&database_url()).await;
         ok(PostgresWallet::<ManualClock>::migrate(&pool).await);
-        PostgresWallet::new(pool, ManualClock::new(UnixMillis(now)))
+        PostgresWallet::new(pool, ManualClock::new(millis(now)))
     }
 
     async fn execute(pool: &sqlx::PgPool, sql: &'static str) -> Result<(), sqlx::Error> {
@@ -336,8 +333,8 @@ mod tests {
             )
             .await
             .is_err());
-            let wallet = PostgresWallet::new(pool, ManualClock::new(UnixMillis(0)));
-            let pending = ok(wallet.open_holds_created_before(UnixMillis(u64::MAX)).await);
+            let wallet = PostgresWallet::new(pool, ManualClock::new(millis(0)));
+            let pending = ok(wallet.open_holds_created_before(millis(u64::MAX)).await);
             let order: Vec<(&str, &str, u64)> = pending
                 .iter()
                 .map(|hold| {
@@ -443,9 +440,7 @@ mod tests {
         let runtime = runtime();
         block(&runtime, async {
             let wallet = wallet(0).await;
-            ok(wallet
-                .open_account(&AccountId(String::from("a")), Currency::Usd)
-                .await);
+            ok(wallet.open_account(&account_id("a"), Currency::Usd).await);
             ok(execute(
                 &wallet.pool,
                 "INSERT INTO balances (account, currency, available, held, deposited) VALUES ('a', 'cny', 0, 0, 0)",
@@ -474,15 +469,13 @@ mod tests {
         let runtime = runtime();
         block(&runtime, async {
             let wallet = wallet(4_242).await;
-            let account = AccountId(String::from("big"));
+            let account = account_id("big");
             assert_eq!(
                 ok(wallet.open_account(&account, Currency::Usd).await),
                 Opened::Created
             );
             assert!(matches!(
-                wallet
-                    .credit(&account, &CreditId(String::from("c-1")), usd(10))
-                    .await,
+                wallet.credit(&account, &credit_id("c-1"), usd(10)).await,
                 Ok(Credited::Applied)
             ));
             let at: i64 = ok(ok(sqlx::query(
@@ -495,16 +488,16 @@ mod tests {
             let too_big = u64::try_from(i64::MAX).map_or(u64::MAX, |max| max - 5);
             assert!(matches!(
                 wallet
-                    .credit(&account, &CreditId(String::from("c-2")), usd(too_big))
+                    .credit(&account, &credit_id("c-2"), usd(too_big))
                     .await,
                 Err(FundingError::Rejected(FundingRejection::Overflow))
             ));
             let past_i64 = u64::try_from(i64::MAX).map_or(u64::MAX, |max| max + 1);
-            let fresh = AccountId(String::from("fresh"));
+            let fresh = account_id("fresh");
             ok(wallet.open_account(&fresh, Currency::Usd).await);
             assert!(matches!(
                 wallet
-                    .credit(&fresh, &CreditId(String::from("c-3")), usd(past_i64))
+                    .credit(&fresh, &credit_id("c-3"), usd(past_i64))
                     .await,
                 Err(FundingError::Rejected(FundingRejection::Overflow))
             ));
@@ -529,7 +522,7 @@ mod tests {
         let runtime = runtime();
         block(&runtime, async {
             let wallet = wallet(0).await;
-            let account = AccountId(String::from("blocked"));
+            let account = account_id("blocked");
             ok(wallet.open_account(&account, Currency::Usd).await);
             ok(execute(
                 &wallet.pool,
@@ -537,9 +530,7 @@ mod tests {
             )
             .await);
             assert!(matches!(
-                wallet
-                    .credit(&account, &CreditId(String::from("blocked")), usd(9))
-                    .await,
+                wallet.credit(&account, &credit_id("blocked"), usd(9)).await,
                 Err(FundingError::Storage(PostgresError::Database(_)))
             ));
             let row = ok(sqlx::query(
@@ -559,7 +550,7 @@ mod tests {
         let runtime = runtime();
         block(&runtime, async {
             let wallet = wallet(0).await;
-            let account = AccountId(String::from("no-entry"));
+            let account = account_id("no-entry");
             ok(wallet.open_account(&account, Currency::Usd).await);
             ok(execute(
                 &wallet.pool,
@@ -567,9 +558,7 @@ mod tests {
             )
             .await);
             assert!(matches!(
-                wallet
-                    .credit(&account, &CreditId(String::from("blocked")), usd(9))
-                    .await,
+                wallet.credit(&account, &credit_id("blocked"), usd(9)).await,
                 Err(FundingError::Storage(PostgresError::Database(_)))
             ));
             let row = ok(sqlx::query(
@@ -583,9 +572,7 @@ mod tests {
             assert_eq!(count_rows(&wallet.pool, "credits").await, 0);
             assert_eq!(count_rows(&wallet.pool, "entries").await, 0);
             assert!(matches!(
-                wallet
-                    .credit(&account, &CreditId(String::from("fine")), usd(9))
-                    .await,
+                wallet.credit(&account, &credit_id("fine"), usd(9)).await,
                 Ok(Credited::Applied)
             ));
             assert_eq!(count_rows(&wallet.pool, "credits").await, 1);
@@ -598,9 +585,9 @@ mod tests {
         let runtime = runtime();
         block(&runtime, async {
             let wallet = wallet(11).await;
-            let account = AccountId(String::from("once"));
+            let account = account_id("once");
             ok(wallet.open_account(&account, Currency::Usd).await);
-            let id = CreditId(String::from("c-once"));
+            let id = credit_id("c-once");
             for _ in 0..3 {
                 ok(wallet.credit(&account, &id, usd(8)).await);
             }
@@ -775,8 +762,8 @@ mod tests {
     fn a_repeated_credit_waits_for_the_first_and_is_applied_once() {
         let runtime = runtime();
         let wallet = Arc::new(block(&runtime, wallet(0)));
-        let account = AccountId(String::from("racer"));
-        let credit = CreditId(String::from("c-race"));
+        let account = account_id("racer");
+        let credit = credit_id("c-race");
         ok(block(
             &runtime,
             wallet.open_account(&account, Currency::Usd),
@@ -789,7 +776,7 @@ mod tests {
         assert!(matches!(
             block(
                 &runtime,
-                credit_in(&mut first, UnixMillis(0), &account, &credit, usd(5))
+                credit_in(&mut first, millis(0), &account, &credit, usd(5))
             ),
             Ok(Credited::Applied)
         ));
@@ -855,22 +842,18 @@ mod tests {
         let runtime = runtime();
         block(&runtime, async {
             let wallet = wallet(0).await;
-            let late =
-                PostgresWallet::new(wallet.pool.clone(), ManualClock::new(UnixMillis(u64::MAX)));
-            let account = AccountId(String::from("late"));
-            let key = KeyId(String::from("late-key"));
-            let held = RequestId(String::from("late-held"));
-            let fresh = RequestId(String::from("late-fresh"));
+            let late = PostgresWallet::new(wallet.pool.clone(), ManualClock::new(millis(u64::MAX)));
+            let account = account_id("late");
+            let key = key_id("late-key");
+            let held = request_id("late-held");
+            let fresh = request_id("late-fresh");
             ok(wallet.open_account(&account, Currency::Usd).await);
             assert!(matches!(
-                late.credit(&account, &CreditId(String::from("c-late")), usd(10))
-                    .await,
+                late.credit(&account, &credit_id("c-late"), usd(10)).await,
                 Err(FundingError::Storage(PostgresError::ClockOutOfRange))
             ));
             assert!(matches!(
-                wallet
-                    .credit(&account, &CreditId(String::from("c-now")), usd(10))
-                    .await,
+                wallet.credit(&account, &credit_id("c-now"), usd(10)).await,
                 Ok(Credited::Applied)
             ));
             assert!(matches!(
@@ -889,10 +872,7 @@ mod tests {
             ));
             assert_eq!(
                 ok(wallet.balance(&account, Currency::Usd).await),
-                SignedMoney {
-                    currency: Currency::Usd,
-                    minor_units: 6,
-                }
+                signed_usd(6)
             );
             let count: i64 = ok(sqlx::query_scalar("SELECT COUNT(*) FROM credits")
                 .fetch_one(&wallet.pool)

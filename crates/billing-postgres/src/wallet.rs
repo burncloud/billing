@@ -886,6 +886,8 @@ fn zero_spent(currency: Currency) -> SpendSoFar {
 
 #[cfg(test)]
 mod tests {
+    use billing_memory::fixtures::{account_id, credit_id, key_id, millis, request_id, usd};
+
     use std::future::Future;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -896,7 +898,7 @@ mod tests {
         credit_entries, CreditId, Credited, FundingError, Opened, PendingHold, StorageFault,
     };
     use billing_memory::{run_wallet_contract, sample_basis, DriveWallet, WalletContract};
-    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
+    use kernel::model::{AccountId, Currency, KeyId, Money, SignedMoney, UnixMillis};
     use kernel::ports::Clock;
     use sqlx::Row;
 
@@ -927,7 +929,7 @@ mod tests {
 
     impl Clock for TestClock {
         fn now(&self) -> UnixMillis {
-            UnixMillis(self.now.load(Ordering::Relaxed))
+            millis(self.now.load(Ordering::Relaxed))
         }
     }
 
@@ -1253,7 +1255,7 @@ mod tests {
             panic!("{error}");
         }
         PgContract {
-            wallet: PostgresWallet::new(pool, TestClock::new(UnixMillis(0))),
+            wallet: PostgresWallet::new(pool, TestClock::new(millis(0))),
             handle,
         }
     }
@@ -1308,19 +1310,15 @@ mod tests {
         if let Err(error) = handle.block_on(super::run_migrations(&pool, previous)) {
             panic!("{error:?}");
         }
-        let wallet = PostgresWallet::new(pool, TestClock::new(UnixMillis(0)));
+        let wallet = PostgresWallet::new(pool, TestClock::new(millis(0)));
         (drive, PgContract { wallet, handle })
     }
 
     #[test]
     fn upgraded_wallet_only_appends_to_history_and_rolls_back_illegal_changes() {
         let (_drive, store) = legacy_store();
-        let a = AccountId("frozen".into());
-        let usd = |minor_units| Money {
-            currency: Currency::Usd,
-            minor_units,
-        };
-        let id = CreditId("initial".into());
+        let a = account_id("frozen");
+        let id = credit_id("initial");
         assert!(store
             .call(store.wallet.open_account(&a, Currency::Usd))
             .is_ok());
@@ -1367,7 +1365,7 @@ mod tests {
             Ok(Credited::AlreadyApplied)
         ));
         assert!(matches!(
-            store.call(store.wallet.credit(&a, &CreditId("next".into()), usd(10))),
+            store.call(store.wallet.credit(&a, &credit_id("next"), usd(10))),
             Ok(Credited::Applied)
         ));
         assert_eq!(store.entries().len(), 4);
@@ -1377,28 +1375,20 @@ mod tests {
     #[test]
     fn the_ledger_check_catches_a_tampered_wallet() {
         let (_drive, store) = legacy_store();
-        let first = AccountId(String::from("t1"));
-        let second = AccountId(String::from("t2"));
-        let key = KeyId(String::from("tamper-key"));
-        let usd = |minor_units| Money {
-            currency: Currency::Usd,
-            minor_units,
-        };
+        let first = account_id("t1");
+        let second = account_id("t2");
+        let key = key_id("tamper-key");
         for (account, id, amount) in [(&first, "c-1", 100), (&second, "c-2", 50)] {
             match store.call(store.wallet.open_account(account, Currency::Usd)) {
                 Ok(_) => {}
                 Err(error) => panic!("{error:?}"),
             }
-            match store.call(
-                store
-                    .wallet
-                    .credit(account, &CreditId(String::from(id)), usd(amount)),
-            ) {
+            match store.call(store.wallet.credit(account, &credit_id(id), usd(amount))) {
                 Ok(Credited::Applied) => {}
                 other => panic!("{other:?}"),
             }
         }
-        let request = RequestId(String::from("tamper-req"));
+        let request = request_id("tamper-req");
         assert!(store
             .call(store.wallet.hold(&first, &request, &key, None, usd(30)))
             .is_ok());
@@ -1475,11 +1465,8 @@ mod tests {
         let url = database_url();
         let drive = TokioDrive::start();
         let store = drive_open(&url, drive.runtime.handle());
-        let account = AccountId(String::from("overflow"));
-        let amount = Money {
-            currency: Currency::Usd,
-            minor_units: 9_223_372_036_854_775_808,
-        };
+        let account = account_id("overflow");
+        let amount = usd(9_223_372_036_854_775_808);
         let result = store.call(store.wallet.deposit(&account, amount));
         assert!(matches!(
             result,
@@ -1497,10 +1484,10 @@ mod tests {
         let drive = TokioDrive::start();
         let store = drive_open(&database_url(), drive.runtime.handle());
         let pair = billing_domain::credit_entries(
-            &AccountId("audit".into()),
-            &kernel::model::CreditId("invoice".into()),
+            &account_id("audit"),
+            &credit_id("invoice"),
             usd(17),
-            UnixMillis(7),
+            millis(7),
         );
         let mut mixed = pair.clone();
         mixed[1].amount.currency = Currency::Cny;
@@ -1519,41 +1506,39 @@ mod tests {
         assert_eq!(store.entries(), [] as [billing::model::Entry; 0]);
     }
 
+    fn revenue_entry(basis: Option<billing::model::PricingBasis>) -> billing::model::Entry {
+        use billing::model::{Direction, Entry, EntryRef, LedgerAccount};
+        Entry {
+            reference: EntryRef::Request(request_id("r")),
+            account: LedgerAccount::Revenue,
+            key: None,
+            direction: Direction::Credit,
+            amount: usd(1),
+            at: millis(3),
+            basis,
+        }
+    }
+
     #[test]
     fn insert_entries_links_each_entry_to_its_own_basis() {
-        use billing::model::{Direction, Entry, EntryRef, LedgerAccount};
         let url = database_url();
         let drive = TokioDrive::start();
         let store = drive_open(&url, drive.runtime.handle());
         let first = sample_basis();
         let mut second = sample_basis();
         second.price = billing::model::SellingPriceVersionId(String::from("sp-2"));
-        let entry = |basis: Option<&billing::model::PricingBasis>| Entry {
-            reference: EntryRef::Request(RequestId(String::from("r"))),
-            account: LedgerAccount::Revenue,
-            key: None,
-            direction: Direction::Credit,
-            amount: Money {
-                currency: Currency::Usd,
-                minor_units: 1,
-            },
-            at: UnixMillis(3),
-            basis: basis.cloned(),
-        };
         let entries = [
-            entry(Some(&first)),
-            entry(Some(&first)),
-            entry(None),
-            entry(Some(&second)),
-            entry(Some(&first)),
+            revenue_entry(Some(first.clone())),
+            revenue_entry(Some(first.clone())),
+            revenue_entry(None),
+            revenue_entry(Some(second)),
+            revenue_entry(Some(first)),
         ]
         .into_iter()
         .flat_map(|credit| {
-            let debit = Entry {
-                direction: Direction::Debit,
-                account: LedgerAccount::Held(AccountId("a".into())),
-                ..credit.clone()
-            };
+            let mut debit = credit.clone();
+            debit.direction = billing::model::Direction::Debit;
+            debit.account = billing::model::LedgerAccount::Held(account_id("a"));
             [debit, credit]
         })
         .collect::<Vec<_>>();
@@ -1574,21 +1559,11 @@ mod tests {
 
     #[test]
     fn insert_entries_rejects_non_usd_mixed_and_overflow_basis_without_writing_rows() {
-        use billing::model::{Direction, Entry, EntryRef, LedgerAccount, PricingBasis};
         const PAST_I64: u64 = 9_223_372_036_854_775_808;
 
         let url = database_url();
         let drive = TokioDrive::start();
         let store = drive_open(&url, drive.runtime.handle());
-        let entry = |basis: PricingBasis| Entry {
-            reference: EntryRef::Request(RequestId(String::from("r"))),
-            account: LedgerAccount::Revenue,
-            key: None,
-            direction: Direction::Credit,
-            amount: usd(1),
-            at: UnixMillis(3),
-            basis: Some(basis),
-        };
         let mut all_cny = sample_basis();
         all_cny.cost.input.currency = Currency::Cny;
         all_cny.cost.cached_input.currency = Currency::Cny;
@@ -1601,7 +1576,7 @@ mod tests {
         let mut selling_cny = sample_basis();
         selling_cny.selling.cached_input.currency = Currency::Cny;
         let mut at_overflow = sample_basis();
-        at_overflow.at = UnixMillis(PAST_I64);
+        at_overflow.at = millis(PAST_I64);
         let mut cost_overflow = sample_basis();
         cost_overflow.cost.output.minor_units = PAST_I64;
         let mut selling_overflow = sample_basis();
@@ -1618,7 +1593,7 @@ mod tests {
         for (bad, expected) in cases {
             let (result, counts) = store.call(async {
                 let mut tx = store.wallet.pool.begin().await.expect("begin");
-                let result = super::insert_entries(&mut tx, &[entry(bad)]).await;
+                let result = super::insert_entries(&mut tx, &[revenue_entry(Some(bad))]).await;
                 let bases: i64 = sqlx::query_scalar("SELECT count(*) FROM settlement_bases")
                     .fetch_one(&mut *tx)
                     .await
@@ -1637,18 +1612,8 @@ mod tests {
 
     #[test]
     fn insert_entries_rejects_valid_then_invalid_batch_without_partial_writes() {
-        use billing::model::{Direction, Entry, EntryRef, LedgerAccount};
         let drive = TokioDrive::start();
         let store = drive_open(&database_url(), drive.runtime.handle());
-        let entry = |basis| Entry {
-            reference: EntryRef::Request(RequestId("r".into())),
-            account: LedgerAccount::Revenue,
-            key: None,
-            direction: Direction::Credit,
-            amount: usd(1),
-            at: UnixMillis(3),
-            basis,
-        };
         let (mut bad_ccy, mut bad_ovf) = (sample_basis(), sample_basis());
         bad_ccy.selling.output.currency = Currency::Cny;
         bad_ovf.cost.input.minor_units = 9_223_372_036_854_775_808;
@@ -1658,7 +1623,11 @@ mod tests {
                 (bad_ccy, BillingRejection::UnsupportedCurrency),
                 (bad_ovf, BillingRejection::Overflow),
             ] {
-                let batch = [entry(None), entry(Some(sample_basis())), entry(Some(bad))];
+                let batch = [
+                    revenue_entry(None),
+                    revenue_entry(Some(sample_basis())),
+                    revenue_entry(Some(bad)),
+                ];
                 let mut tx = store.wallet.pool.begin().await.expect("begin");
                 let res = super::insert_entries(&mut tx, &batch).await;
                 let counts: (i64, i64) = sqlx::query_as(sql).fetch_one(&mut *tx).await.expect("c");
@@ -1678,8 +1647,8 @@ mod tests {
         rt.block_on(async {
             let pg = open_store(&database_url(), rt.handle().clone()).await;
             let wl = &pg.wallet;
-            let (ac, ky) = (AccountId("once".into()), KeyId("once-k".into()));
-            let (r1, r2) = (RequestId("r1".into()), RequestId("r2".into()));
+            let (ac, ky) = (account_id("once"), key_id("once-k"));
+            let (r1, r2) = (request_id("r1"), request_id("r2"));
             wl.deposit(&ac, usd(100)).await.expect("dep");
             let h1 = wl.hold(&ac, &r1, &ky, None, usd(40)).await.expect("h1");
             let h2 = wl.hold(&ac, &r2, &ky, None, usd(40)).await.expect("h2");
@@ -1707,14 +1676,10 @@ mod tests {
         let url = database_url();
         let drive = TokioDrive::start();
         let store = drive_open(&url, drive.runtime.handle());
-        let account = AccountId(String::from("spent-tx"));
-        let key = KeyId(String::from("spent-key"));
-        let settled = RequestId(String::from("spent-settled"));
-        let open = RequestId(String::from("spent-open"));
-        let usd = |minor_units| Money {
-            currency: Currency::Usd,
-            minor_units,
-        };
+        let account = account_id("spent-tx");
+        let key = key_id("spent-key");
+        let settled = request_id("spent-settled");
+        let open = request_id("spent-open");
         assert!(store.call(store.wallet.deposit(&account, usd(200))).is_ok());
         let settled_id =
             match store.call(store.wallet.hold(&account, &settled, &key, None, usd(60))) {
@@ -1745,18 +1710,11 @@ mod tests {
         assert!(store
             .call(store.wallet.hold(&account, &open, &key, None, usd(40)))
             .is_ok());
-        let spent = match store.call(store.wallet.spent(&key, Currency::Usd, UnixMillis(0))) {
+        let spent = match store.call(store.wallet.spent(&key, Currency::Usd, millis(0))) {
             Ok(spent) => spent,
             Err(error) => panic!("{error:?}"),
         };
         assert_eq!(spent.minor_units, 100);
-    }
-
-    fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
     }
 
     fn exec(store: &PgContract, sql: &str) {
@@ -1816,8 +1774,8 @@ mod tests {
         let url = database_url();
         let drive = TokioDrive::start();
         let store = drive_open(&url, drive.runtime.handle());
-        let account = AccountId(String::from("key-lock"));
-        let request = RequestId(String::from("key-lock-req"));
+        let account = account_id("key-lock");
+        let request = request_id("key-lock-req");
         let key = KeyId(format!("key-lock-{}", std::process::id()));
         assert!(store.call(store.wallet.deposit(&account, usd(100))).is_ok());
         let (tx, pid) = blocker(
@@ -1855,9 +1813,9 @@ mod tests {
         let url = database_url();
         let drive = TokioDrive::start();
         let store = drive_open(&url, drive.runtime.handle());
-        let account = AccountId(String::from("race-insert"));
-        let request = RequestId(String::from("race-insert-req"));
-        let key = KeyId(String::from("race-insert-late"));
+        let account = account_id("race-insert");
+        let request = request_id("race-insert-req");
+        let key = key_id("race-insert-late");
         assert!(store.call(store.wallet.deposit(&account, usd(100))).is_ok());
         let (mut blocker, pid) = blocker(
             &store,
@@ -1909,9 +1867,9 @@ mod tests {
         let url = database_url();
         let drive = TokioDrive::start();
         let store = drive_open(&url, drive.runtime.handle());
-        let account = AccountId(String::from("insert-fails"));
-        let request = RequestId(String::from("insert-fails-req"));
-        let key = KeyId(String::from("blocked"));
+        let account = account_id("insert-fails");
+        let request = request_id("insert-fails-req");
+        let key = key_id("blocked");
         assert!(store.call(store.wallet.deposit(&account, usd(100))).is_ok());
         exec(
             &store,
