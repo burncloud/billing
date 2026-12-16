@@ -276,7 +276,7 @@ pub(super) async fn record_settlement_in(
     }
     let basis = validated.as_basis();
     let (ac, rq) = (account.0.as_str(), request.0.as_str());
-    let cc = currency_code(amount.currency);
+    let cc = currency_code(amount.currency).map_err(WalletError::Storage)?;
     if let Some(ctx) = lock_context(tx, account, request).await? {
         if ctx.resolved_amount.is_some() {
             return Ok(ctx);

@@ -96,10 +96,7 @@ impl Pricing for ModelPrice {
             .ok_or(PricingError::Overflow)?;
         let minor_units = u64::try_from(total.div_ceil(u128::from(TOKENS_PER_PRICE_UNIT)))
             .map_err(|_| PricingError::Overflow)?;
-        Ok(Money {
-            currency: self.currency,
-            minor_units,
-        })
+        Ok(Money::new(self.currency, minor_units))
     }
 }
 
@@ -116,18 +113,11 @@ mod tests {
     }
 
     fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
+        Money::new(Currency::Usd, minor_units)
     }
 
     fn usage(input_tokens: u64, cached_input_tokens: u64, output_tokens: u64) -> TokenUsage {
-        TokenUsage {
-            input_tokens,
-            cached_input_tokens,
-            output_tokens,
-        }
+        TokenUsage::new(input_tokens, cached_input_tokens, output_tokens)
     }
 
     fn price_of(input: u64, cached_input: u64, output: u64) -> Result<ModelPrice, PriceRejection> {

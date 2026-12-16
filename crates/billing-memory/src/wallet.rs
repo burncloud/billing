@@ -50,7 +50,7 @@ impl ManualClock {
 
 impl Clock for ManualClock {
     fn now(&self) -> UnixMillis {
-        UnixMillis(self.now.load(Ordering::Relaxed))
+        UnixMillis::new(self.now.load(Ordering::Relaxed))
     }
 }
 
@@ -90,7 +90,7 @@ impl<C> MemoryWallet<C> {
 
 impl Default for MemoryWallet<ManualClock> {
     fn default() -> Self {
-        Self::new(ManualClock::new(UnixMillis(0)))
+        Self::new(ManualClock::new(UnixMillis::new(0)))
     }
 }
 
@@ -100,6 +100,7 @@ impl WalletContract for MemoryWallet<ManualClock> {
     }
 
     fn deposit(&self, account: &AccountId, amount: Money) -> Result<(), WalletError<StorageFault>> {
+        check_currency(amount.currency)?;
         let mut state = self.lock();
         let key = (account.clone(), amount.currency);
         let credit = i64::try_from(amount.minor_units)
@@ -123,7 +124,7 @@ impl WalletContract for MemoryWallet<ManualClock> {
             .checked_add(amount.minor_units)
             .ok_or(WalletError::Rejected(BillingRejection::Overflow))?;
         state.deposits.insert(key.clone(), deposited);
-        let seed = CreditId(format!("seed-{}", state.entries.len()));
+        let seed = CreditId::new(format!("seed-{}", state.entries.len()));
         let at = self.clock.now();
         state
             .entries
@@ -131,14 +132,8 @@ impl WalletContract for MemoryWallet<ManualClock> {
         state.balances.insert(
             key,
             WalletSnapshot {
-                available: SignedMoney {
-                    currency: amount.currency,
-                    minor_units: available,
-                },
-                held: Money {
-                    currency: amount.currency,
-                    minor_units: held,
-                },
+                available: SignedMoney::new(amount.currency, available),
+                held: Money::new(amount.currency, held),
             },
         );
         Ok(())
@@ -162,14 +157,8 @@ impl WalletContract for MemoryWallet<ManualClock> {
         state.balances.insert(
             key,
             WalletSnapshot {
-                available: SignedMoney {
-                    currency,
-                    minor_units: 0,
-                },
-                held: Money {
-                    currency,
-                    minor_units: 0,
-                },
+                available: SignedMoney::new(currency, 0),
+                held: Money::new(currency, 0),
             },
         );
         Ok(Opened::Created)
@@ -214,14 +203,8 @@ impl WalletContract for MemoryWallet<ManualClock> {
         state.balances.insert(
             balance_key.clone(),
             WalletSnapshot {
-                available: SignedMoney {
-                    currency: amount.currency,
-                    minor_units: funded.available,
-                },
-                held: Money {
-                    currency: amount.currency,
-                    minor_units: held,
-                },
+                available: SignedMoney::new(amount.currency, funded.available),
+                held: Money::new(amount.currency, held),
             },
         );
         state.deposits.insert(balance_key, funded.deposited);
@@ -231,6 +214,7 @@ impl WalletContract for MemoryWallet<ManualClock> {
     }
 
     fn funds(&self, currency: Currency) -> Result<CurrencyFunds, WalletError<StorageFault>> {
+        check_currency(currency)?;
         let state = self.lock();
         let mut available = 0_i128;
         let mut held = 0_u64;
@@ -280,6 +264,7 @@ impl<C: Clock + Sync> MemoryWallet<C> {
         cap: Option<KeyCap>,
         amount: Money,
     ) -> Result<HoldId, WalletError<StorageFault>> {
+        check_currency(amount.currency)?;
         let mut state = self.lock();
         let balance_key = (account.clone(), amount.currency);
         let balance = state.balances.get(&balance_key).copied();
@@ -403,6 +388,7 @@ impl<C: Clock + Sync> MemoryWallet<C> {
         account: &AccountId,
         currency: Currency,
     ) -> Result<SignedMoney, WalletError<StorageFault>> {
+        check_currency(currency)?;
         let state = self.lock();
         state
             .balances
@@ -440,14 +426,14 @@ impl<C: Clock + Sync> MemoryWallet<C> {
                 continue;
             };
             if created_at < cutoff {
-                pending.push(PendingHold {
-                    hold: hold_id,
-                    account: account.clone(),
-                    request: request.clone(),
-                    key: open.key.clone(),
-                    amount: open.amount,
+                pending.push(PendingHold::new(
+                    hold_id,
+                    account.clone(),
+                    request.clone(),
+                    open.key.clone(),
+                    open.amount,
                     created_at,
-                });
+                ));
             }
         }
         pending.sort_by(|left, right| {
@@ -466,16 +452,14 @@ impl<C: Clock + Sync> MemoryWallet<C> {
         currency: Currency,
         since: UnixMillis,
     ) -> Result<Money, WalletError<StorageFault>> {
+        check_currency(currency)?;
         let state = self.lock();
         let spent = state.spend(key, currency, since)?;
         spent
             .settled
             .minor_units
             .checked_add(spent.open.minor_units)
-            .map(|minor_units| Money {
-                currency,
-                minor_units,
-            })
+            .map(|minor_units| Money::new(currency, minor_units))
             .ok_or(WalletError::Rejected(BillingRejection::Overflow))
     }
 }
@@ -576,7 +560,7 @@ fn next_hold_id(state: &mut State) -> Result<HoldId, WalletError<StorageFault>> 
         .checked_add(1)
         .ok_or(WalletError::Rejected(BillingRejection::Overflow))?;
     state.next_hold = next;
-    Ok(HoldId(next.to_string()))
+    Ok(HoldId::new(next.to_string()))
 }
 
 fn reject_closed(existing: Option<&ExistingHold>) -> WalletError<StorageFault> {
@@ -626,15 +610,17 @@ impl State {
                 .ok_or(WalletError::Rejected(BillingRejection::Overflow))?;
         }
         Ok(SpendSoFar {
-            settled: Money {
-                currency,
-                minor_units: settled,
-            },
-            open: Money {
-                currency,
-                minor_units: open,
-            },
+            settled: Money::new(currency, settled),
+            open: Money::new(currency, open),
         })
+    }
+}
+
+fn check_currency(currency: Currency) -> Result<(), WalletError<StorageFault>> {
+    if matches!(currency, Currency::Usd | Currency::Cny) {
+        Ok(())
+    } else {
+        Err(WalletError::Rejected(BillingRejection::UnsupportedCurrency))
     }
 }
 
@@ -647,6 +633,7 @@ fn revenue_of(entries: &[Entry], currency: Currency) -> Result<u64, WalletError<
         total = match entry.direction {
             Direction::Credit => total.checked_add(entry.amount.minor_units),
             Direction::Debit => total.checked_sub(entry.amount.minor_units),
+            _ => return Err(WalletError::Rejected(BillingRejection::Unbalanced)),
         }
         .ok_or(WalletError::Rejected(BillingRejection::Overflow))?;
     }
@@ -654,10 +641,7 @@ fn revenue_of(entries: &[Entry], currency: Currency) -> Result<u64, WalletError<
 }
 
 fn zero_spent(currency: Currency) -> SpendSoFar {
-    let zero = Money {
-        currency,
-        minor_units: 0,
-    };
+    let zero = Money::new(currency, 0);
     SpendSoFar {
         settled: zero,
         open: zero,

@@ -10,10 +10,26 @@ use crate::posting::push_pair;
 ///
 /// 不是 USD 时返回 `FundingRejection::UnsupportedCurrency`。
 pub fn check_funding_currency(currency: Currency) -> Result<(), FundingRejection> {
-    match currency {
-        Currency::Usd => Ok(()),
-        Currency::Cny => Err(FundingRejection::UnsupportedCurrency),
+    if currency == Currency::Usd {
+        Ok(())
+    } else {
+        Err(FundingRejection::UnsupportedCurrency)
     }
+}
+
+/// 校验不依赖账户状态的入账条件。
+///
+/// # Errors
+///
+/// 按单号为空、金额为零、币种不支持的顺序返回首个拒绝原因。
+pub fn check_credit_input(credit: &CreditId, amount: Money) -> Result<(), FundingRejection> {
+    if credit.0.is_empty() {
+        return Err(FundingRejection::EmptyCreditId);
+    }
+    if amount.minor_units == 0 {
+        return Err(FundingRejection::ZeroAmount);
+    }
+    check_funding_currency(amount.currency)
 }
 
 /// 一个币种的余额行里和入账有关的列。`available` 允许为负，入账直接冲抵负余额，且保持 `available + held <= i64::MAX` 以免阻塞冻结退回或释放。
@@ -78,13 +94,7 @@ pub enum CreditPosting {
 /// 没有余额行时返回 `FundingRejection::NotOpened`。
 /// 相加溢出时返回 `FundingRejection::Overflow`。
 pub fn post_credit(request: &CreditRequest<'_>) -> Result<CreditPosting, FundingRejection> {
-    if request.credit.0.is_empty() {
-        return Err(FundingRejection::EmptyCreditId);
-    }
-    if request.amount.minor_units == 0 {
-        return Err(FundingRejection::ZeroAmount);
-    }
-    check_funding_currency(request.amount.currency)?;
+    check_credit_input(request.credit, request.amount)?;
     match request.existing {
         Some(previous) if previous == request.amount => return Ok(CreditPosting::AlreadyApplied),
         Some(_) => return Err(FundingRejection::ConflictingCredit),
@@ -148,14 +158,11 @@ mod tests {
     };
 
     fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
+        Money::new(Currency::Usd, minor_units)
     }
 
     fn id(value: &str) -> CreditId {
-        CreditId(String::from(value))
+        CreditId::new(String::from(value))
     }
 
     fn row(available: i64, deposited: u64) -> FundingRow {
@@ -167,7 +174,7 @@ mod tests {
     }
 
     fn account() -> AccountId {
-        AccountId(String::from("acct"))
+        AccountId::new(String::from("acct"))
     }
 
     fn post(
@@ -182,7 +189,7 @@ mod tests {
             amount,
             row,
             existing,
-            at: UnixMillis(7),
+            at: UnixMillis::new(7),
         })
     }
 
@@ -208,14 +215,16 @@ mod tests {
         let Ok(CreditPosting::Apply(applied)) = posting else {
             panic!("{posting:?}");
         };
-        let expected = |account, direction| Entry {
-            reference: EntryRef::Credit(id("c-1")),
-            account,
-            key: None,
-            direction,
-            amount: usd(40),
-            at: UnixMillis(7),
-            basis: None,
+        let expected = |account, direction| {
+            Entry::new(
+                EntryRef::Credit(id("c-1")),
+                account,
+                None,
+                direction,
+                usd(40),
+                UnixMillis::new(7),
+                None,
+            )
         };
         assert_eq!(
             applied.entries,
@@ -244,10 +253,7 @@ mod tests {
 
     #[test]
     fn only_usd_can_be_funded() {
-        let cny = Money {
-            currency: Currency::Cny,
-            minor_units: 40,
-        };
+        let cny = Money::new(Currency::Cny, 40);
         assert_eq!(check_funding_currency(Currency::Usd), Ok(()));
         assert_eq!(
             check_funding_currency(Currency::Cny),
@@ -350,14 +356,8 @@ mod tests {
 
     #[test]
     fn credit_rejections_keep_this_order() {
-        let cny = Money {
-            currency: Currency::Cny,
-            minor_units: 0,
-        };
-        let cny_paid = Money {
-            currency: Currency::Cny,
-            minor_units: 3,
-        };
+        let cny = Money::new(Currency::Cny, 0);
+        let cny_paid = Money::new(Currency::Cny, 3);
         assert_eq!(
             post(&id(""), cny, None, Some(usd(1))),
             Err(FundingRejection::EmptyCreditId)

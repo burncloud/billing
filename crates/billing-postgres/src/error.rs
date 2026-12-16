@@ -1,6 +1,21 @@
 /// `Wallet::Error`，也是 `PostgresPrices::load` 的错误。包住数据库失败、迁移失败，以及读到的坏数据。
 #[derive(Debug, thiserror::Error)]
 pub enum PostgresError {
+    /// 无法映射的领域错误，保留原值以便排查。
+    #[error("领域记账失败")]
+    Domain(Box<billing::errors::WalletError<billing_domain::StorageFault>>),
+    /// 无法列出冻结时保留未识别的错误。
+    #[error("无法列出冻结")]
+    HoldList(Box<billing::errors::WalletError<PostgresError>>),
+    /// 当前版本无法写入的分录。
+    #[error("无法写入分录")]
+    UnsupportedEntry(Box<billing::model::Entry>),
+    /// 当前版本没有定义数据库编码的币种。
+    #[error("不支持的币种")]
+    UnsupportedCurrency(kernel::model::Currency),
+    /// 当前版本没有定义数据库编码的客户类型。
+    #[error("不支持的客户类型")]
+    UnsupportedCustomer(kernel::model::CustomerType),
     /// 目标账户在对应币种下缺少余额行。
     #[error("没有余额行")]
     MissingBalance,

@@ -107,7 +107,7 @@ impl<C> PostgresWallet<C> {
             "SELECT available, held FROM balances WHERE account = $1 AND currency = $2",
         )
         .bind(account.0.as_str())
-        .bind(currency_code(currency))
+        .bind(currency_code(currency)?)
         .fetch_optional(&self.pool)
         .await
         .map_err(database)?;
@@ -139,6 +139,7 @@ impl<C> PostgresWallet<C> {
         since: UnixMillis,
         until: UnixMillis,
     ) -> Result<Money, PostgresError> {
+        let code = currency_code(currency)?;
         let Some((from, to)) = bounds(since, until) else {
             return Ok(money(currency, 0));
         };
@@ -146,7 +147,7 @@ impl<C> PostgresWallet<C> {
             format!("SELECT COALESCE(SUM(amount), 0)::TEXT AS total FROM ({CHARGES}) AS charges");
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(account.0.as_str())
-            .bind(currency_code(currency))
+            .bind(code)
             .bind(from)
             .bind(to)
             .fetch_one(&self.pool)
@@ -176,6 +177,7 @@ impl<C> PostgresWallet<C> {
         after: Option<LedgerCursor>,
         size: PageSize,
     ) -> Result<LedgerPage, PostgresError> {
+        let code = currency_code(currency)?;
         let Some((from, to)) = bounds(since, until) else {
             return Ok(LedgerPage {
                 lines: Vec::new(),
@@ -191,7 +193,7 @@ impl<C> PostgresWallet<C> {
         let cursor = cursor_bound(after);
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(account.0.as_str())
-            .bind(currency_code(currency))
+            .bind(code)
             .bind(from)
             .bind(to)
             .bind(cursor.map(|(at, _)| at))
@@ -243,13 +245,13 @@ fn line_from_row(
     let reference: String = row.try_get("reference").map_err(database)?;
     let is_credit: bool = row.try_get("is_credit").map_err(database)?;
     let reference = if is_credit {
-        EntryRef::Credit(CreditId(reference))
+        EntryRef::Credit(CreditId::new(reference))
     } else {
-        EntryRef::Request(RequestId(reference))
+        EntryRef::Request(RequestId::new(reference))
     };
     Ok((
         LedgerLine {
-            at: UnixMillis(unsigned(row, "at")?),
+            at: UnixMillis::new(unsigned(row, "at")?),
             reference,
             amount: money(currency, unsigned(row, "amount")?),
         },

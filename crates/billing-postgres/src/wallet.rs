@@ -162,7 +162,7 @@ impl<C: Clock + Sync> Wallet for PostgresWallet<C> {
         let row =
             sqlx::query("SELECT available FROM balances WHERE account = $1 AND currency = $2")
                 .bind(account.0.as_str())
-                .bind(currency_code(currency))
+                .bind(currency_code(currency).map_err(WalletError::Storage)?)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(storage)?;
@@ -446,7 +446,7 @@ async fn lock_balance(
         "SELECT available, held FROM balances WHERE account = $1 AND currency = $2 FOR UPDATE",
     )
     .bind(account.0.as_str())
-    .bind(currency_code(currency))
+    .bind(currency_code(currency).map_err(WalletError::Storage)?)
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage)?;
@@ -471,7 +471,7 @@ async fn peek_key(
             .fetch_optional(&mut **tx)
             .await
             .map_err(storage)?;
-    Ok(key.map(KeyId))
+    Ok(key.map(KeyId::new))
 }
 
 async fn lock_hold(
@@ -490,7 +490,7 @@ async fn lock_hold(
     match row {
         None => Ok(None),
         Some(row) => {
-            let token = HoldId(row.try_get::<String, _>("hold_token").map_err(storage)?);
+            let token = HoldId::new(row.try_get::<String, _>("hold_token").map_err(storage)?);
             Ok(Some((hold_from_row(&row)?, token)))
         }
     }
@@ -520,7 +520,7 @@ where
         "SELECT amount FROM entries WHERE entry_key = $1 AND currency = $2 AND direction = 'credit' AND account_kind = 'revenue' AND at >= $3",
     )
     .bind(key.0.as_str())
-    .bind(currency_code(currency))
+    .bind(currency_code(currency).map_err(WalletError::Storage)?)
     .bind(to_i64(since.0)?)
     .fetch_all(executor)
     .await
@@ -537,7 +537,7 @@ where
 {
     sqlx::query("SELECT amount FROM holds WHERE hold_key = $1 AND currency = $2 AND state = 'open'")
         .bind(key.0.as_str())
-        .bind(currency_code(currency))
+        .bind(currency_code(currency).map_err(WalletError::Storage)?)
         .fetch_all(executor)
         .await
         .map_err(storage)
@@ -575,7 +575,7 @@ async fn write_balance(
         "UPDATE balances SET available = $3, held = $4 WHERE account = $1 AND currency = $2",
     )
     .bind(account.0.as_str())
-    .bind(currency_code(balance.available.currency))
+    .bind(currency_code(balance.available.currency).map_err(WalletError::Storage)?)
     .bind(balance.available.minor_units)
     .bind(to_i64(balance.held.minor_units)?)
     .execute(&mut **tx)
@@ -602,13 +602,13 @@ async fn insert_open_hold(
     .bind(account.0.as_str())
     .bind(request.0.as_str())
     .bind(key.0.as_str())
-    .bind(currency_code(amount.currency))
+    .bind(currency_code(amount.currency).map_err(WalletError::Storage)?)
     .bind(to_i64(amount.minor_units)?)
     .bind(clock_i64(now)?)
     .fetch_one(&mut **tx)
     .await;
     match result {
-        Ok(token) => Ok(HoldId(token)),
+        Ok(token) => Ok(HoldId::new(token)),
         Err(error) if is_unique(&error) => Err(rejected(BillingRejection::DuplicateRequest)),
         Err(error) => Err(storage(error)),
     }
@@ -692,14 +692,17 @@ pub(super) async fn insert_entry_row(
         LedgerAccount::Held(id) => ("held", Some(id.0.as_str())),
         LedgerAccount::Revenue => ("revenue", None),
         LedgerAccount::Funding => ("funding", None),
+        _ => return Err(PostgresError::UnsupportedEntry(Box::new(entry.clone()))),
     };
     let (reference_kind, reference) = match &entry.reference {
         EntryRef::Request(id) => ("request", id.0.as_str()),
         EntryRef::Credit(id) => ("credit", id.0.as_str()),
+        _ => return Err(PostgresError::UnsupportedEntry(Box::new(entry.clone()))),
     };
     let direction = match entry.direction {
         Direction::Debit => "debit",
         Direction::Credit => "credit",
+        _ => return Err(PostgresError::UnsupportedEntry(Box::new(entry.clone()))),
     };
     sqlx::query(
         "INSERT INTO entries (reference, reference_kind, account_kind, account_id, entry_key, direction, currency, amount, at, basis_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
@@ -710,7 +713,7 @@ pub(super) async fn insert_entry_row(
     .bind(account_id)
     .bind(entry.key.as_ref().map(|key| key.0.as_str()))
     .bind(direction)
-    .bind(currency_code(entry.amount.currency))
+    .bind(currency_code(entry.amount.currency)?)
     .bind(i64::try_from(entry.amount.minor_units).map_err(|_| PostgresError::AmountOutOfRange)?)
     .bind(i64::try_from(entry.at.0).map_err(|_| PostgresError::ClockOutOfRange)?)
     .bind(basis_id)
@@ -730,7 +733,7 @@ fn hold_from_row(row: &sqlx::postgres::PgRow) -> Result<ExistingHold, WalletErro
         "settled" => Ok(ExistingHold::Settled),
         "released" => Ok(ExistingHold::Released),
         "open" => {
-            let key = KeyId(row.try_get::<String, _>("hold_key").map_err(storage)?);
+            let key = KeyId::new(row.try_get::<String, _>("hold_key").map_err(storage)?);
             let currency = parse_currency(&row.try_get::<String, _>("currency").map_err(storage)?)
                 .map_err(WalletError::Storage)?;
             let amount = minor_from_row(row, "amount")?;
@@ -748,8 +751,8 @@ fn entry_from_row(row: &sqlx::postgres::PgRow) -> Result<Entry, WalletError<Post
     let kind: String = row.try_get("account_kind").map_err(storage)?;
     let account_id: Option<String> = row.try_get("account_id").map_err(storage)?;
     let account = match (kind.as_str(), account_id) {
-        ("available", Some(id)) => LedgerAccount::Available(AccountId(id)),
-        ("held", Some(id)) => LedgerAccount::Held(AccountId(id)),
+        ("available", Some(id)) => LedgerAccount::Available(AccountId::new(id)),
+        ("held", Some(id)) => LedgerAccount::Held(AccountId::new(id)),
         ("revenue", None) => LedgerAccount::Revenue,
         ("funding", None) => LedgerAccount::Funding,
         _ => return Err(WalletError::Storage(PostgresError::UnknownEntry)),
@@ -772,19 +775,19 @@ fn entry_from_row(row: &sqlx::postgres::PgRow) -> Result<Entry, WalletError<Post
     let reference: String = row.try_get("reference").map_err(storage)?;
     let reference_kind: String = row.try_get("reference_kind").map_err(storage)?;
     let reference = match reference_kind.as_str() {
-        "request" => EntryRef::Request(RequestId(reference)),
-        "credit" => EntryRef::Credit(kernel::model::CreditId(reference)),
+        "request" => EntryRef::Request(RequestId::new(reference)),
+        "credit" => EntryRef::Credit(kernel::model::CreditId::new(reference)),
         _ => return Err(WalletError::Storage(PostgresError::UnknownEntry)),
     };
-    Ok(Entry {
+    Ok(Entry::new(
         reference,
         account,
-        key: entry_key.map(KeyId),
+        entry_key.map(KeyId::new),
         direction,
-        amount: money(currency, minor_from_row(row, "amount")?),
-        at: UnixMillis(at),
-        basis: basis::basis_from_row(row).map_err(WalletError::Storage)?,
-    })
+        money(currency, minor_from_row(row, "amount")?),
+        UnixMillis::new(at),
+        basis::basis_from_row(row).map_err(WalletError::Storage)?,
+    ))
 }
 
 fn from_domain<T>(
@@ -799,6 +802,7 @@ fn from_domain<T>(
         Err(WalletError::Storage(StorageFault::HeldBelowOpen)) => {
             Err(WalletError::Storage(PostgresError::HeldBelowOpen))
         }
+        Err(other) => Err(WalletError::Storage(PostgresError::Domain(Box::new(other)))),
     }
 }
 
@@ -848,10 +852,11 @@ fn is_unique(error: &sqlx::Error) -> bool {
         .is_some_and(|code| code == "23505")
 }
 
-fn currency_code(currency: Currency) -> &'static str {
+fn currency_code(currency: Currency) -> Result<&'static str, PostgresError> {
     match currency {
-        Currency::Usd => "usd",
-        Currency::Cny => "cny",
+        Currency::Usd => Ok("usd"),
+        Currency::Cny => Ok("cny"),
+        _ => Err(PostgresError::UnsupportedCurrency(currency)),
     }
 }
 
@@ -864,17 +869,11 @@ pub(crate) fn parse_currency(value: &str) -> Result<Currency, PostgresError> {
 }
 
 fn money(currency: Currency, minor_units: u64) -> Money {
-    Money {
-        currency,
-        minor_units,
-    }
+    Money::new(currency, minor_units)
 }
 
 fn signed_money(currency: Currency, minor_units: i64) -> SignedMoney {
-    SignedMoney {
-        currency,
-        minor_units,
-    }
+    SignedMoney::new(currency, minor_units)
 }
 
 fn zero_spent(currency: Currency) -> SpendSoFar {
@@ -965,7 +964,7 @@ mod tests {
             currency: Currency,
         ) -> Result<billing_domain::CurrencyFunds, WalletError<PostgresError>> {
             let balances = sqlx::query("SELECT available, held FROM balances WHERE currency = $1")
-                .bind(currency_code(currency))
+                .bind(currency_code(currency).map_err(WalletError::Storage)?)
                 .fetch_all(&self.pool)
                 .await
                 .map_err(storage)?;
@@ -982,7 +981,7 @@ mod tests {
             let revenue_rows = sqlx::query(
                 "SELECT direction, amount FROM entries WHERE currency = $1 AND account_kind = 'revenue'",
             )
-            .bind(currency_code(currency))
+            .bind(currency_code(currency).map_err(WalletError::Storage)?)
             .fetch_all(&self.pool)
             .await
             .map_err(storage)?;
@@ -1018,7 +1017,7 @@ mod tests {
             for row in rows {
                 let currency: String = row.try_get("currency").map_err(storage)?;
                 accounts.push(billing_domain::AccountFunds {
-                    account: AccountId(row.try_get("account").map_err(storage)?),
+                    account: AccountId::new(row.try_get("account").map_err(storage)?),
                     currency: super::parse_currency(&currency).map_err(WalletError::Storage)?,
                     available: signed_from_row(&row, "available")?,
                     held: minor_from_row(&row, "held")?,
@@ -1038,7 +1037,7 @@ mod tests {
             "INSERT INTO balances (account, currency, available, held, deposited) VALUES ($1, $2, 0, 0, 0) ON CONFLICT DO NOTHING",
         )
         .bind(account.0.as_str())
-        .bind(currency_code(amount.currency))
+        .bind(currency_code(amount.currency).map_err(WalletError::Storage)?)
         .execute(&mut **tx)
         .await
         .map_err(storage)?;
@@ -1046,7 +1045,7 @@ mod tests {
             "SELECT available, deposited FROM balances WHERE account = $1 AND currency = $2 FOR UPDATE",
         )
         .bind(account.0.as_str())
-        .bind(currency_code(amount.currency))
+        .bind(currency_code(amount.currency).map_err(WalletError::Storage)?)
         .fetch_optional(&mut **tx)
         .await
         .map_err(storage)?;
@@ -1064,13 +1063,13 @@ mod tests {
             "UPDATE balances SET available = $3, deposited = $4 WHERE account = $1 AND currency = $2",
         )
         .bind(account.0.as_str())
-        .bind(currency_code(amount.currency))
+        .bind(currency_code(amount.currency).map_err(WalletError::Storage)?)
         .bind(available)
         .bind(to_i64(deposited)?)
         .execute(&mut **tx)
         .await
         .map_err(storage)?;
-        let seed = CreditId(format!("seed-{}", SEEDS.fetch_add(1, Ordering::Relaxed)));
+        let seed = CreditId::new(format!("seed-{}", SEEDS.fetch_add(1, Ordering::Relaxed)));
         super::insert_entries(tx, &credit_entries(account, &seed, amount, now)).await?;
         Ok(())
     }
@@ -1204,7 +1203,7 @@ mod tests {
             match self.call(Funding::open_account(&self.wallet, account, currency)) {
                 Ok(opened) => Ok(opened),
                 Err(FundingError::Rejected(reason)) => Err(FundingError::Rejected(reason)),
-                Err(FundingError::Storage(error)) => panic!("{error:?}"),
+                Err(error) => panic!("{error:?}"),
             }
         }
 
@@ -1217,7 +1216,7 @@ mod tests {
             match self.call(Funding::credit(&self.wallet, account, credit, amount)) {
                 Ok(credited) => Ok(credited),
                 Err(FundingError::Rejected(reason)) => Err(FundingError::Rejected(reason)),
-                Err(FundingError::Storage(error)) => panic!("{error:?}"),
+                Err(error) => panic!("{error:?}"),
             }
         }
     }
@@ -1508,15 +1507,15 @@ mod tests {
 
     fn revenue_entry(basis: Option<billing::model::PricingBasis>) -> billing::model::Entry {
         use billing::model::{Direction, Entry, EntryRef, LedgerAccount};
-        Entry {
-            reference: EntryRef::Request(request_id("r")),
-            account: LedgerAccount::Revenue,
-            key: None,
-            direction: Direction::Credit,
-            amount: usd(1),
-            at: millis(3),
+        Entry::new(
+            EntryRef::Request(request_id("r")),
+            LedgerAccount::Revenue,
+            None,
+            Direction::Credit,
+            usd(1),
+            millis(3),
             basis,
-        }
+        )
     }
 
     #[test]
@@ -1526,7 +1525,7 @@ mod tests {
         let store = drive_open(&url, drive.runtime.handle());
         let first = sample_basis();
         let mut second = sample_basis();
-        second.price = billing::model::SellingPriceVersionId(String::from("sp-2"));
+        second.price = billing::model::SellingPriceVersionId::new(String::from("sp-2"));
         let entries = [
             revenue_entry(Some(first.clone())),
             revenue_entry(Some(first.clone())),
@@ -1653,7 +1652,7 @@ mod tests {
             let h1 = wl.hold(&ac, &r1, &ky, None, usd(40)).await.expect("h1");
             let h2 = wl.hold(&ac, &r2, &ky, None, usd(40)).await.expect("h2");
             let (b1, mut b2, mut bad) = (sample_basis(), sample_basis(), sample_basis());
-            b2.price = SellingPriceVersionId("sp-2".into());
+            b2.price = SellingPriceVersionId::new("sp-2".into());
             bad.cost.input.currency = Currency::Cny;
             let (c, amt) = (super::basis::take_validation_count, usd(30));
             let _ = c();
@@ -1776,7 +1775,7 @@ mod tests {
         let store = drive_open(&url, drive.runtime.handle());
         let account = account_id("key-lock");
         let request = request_id("key-lock-req");
-        let key = KeyId(format!("key-lock-{}", std::process::id()));
+        let key = KeyId::new(format!("key-lock-{}", std::process::id()));
         assert!(store.call(store.wallet.deposit(&account, usd(100))).is_ok());
         let (tx, pid) = blocker(
             &store,
@@ -1799,13 +1798,7 @@ mod tests {
         assert!(waited, "hold did not wait for the key lock");
         assert!(result.is_ok());
         let balance = store.call(store.wallet.balance(&account, Currency::Usd));
-        assert!(matches!(
-            balance,
-            Ok(SignedMoney {
-                currency: Currency::Usd,
-                minor_units: 70
-            })
-        ));
+        assert!(matches!(balance, Ok(actual) if actual == SignedMoney::new(Currency::Usd, 70)));
     }
 
     #[test]
@@ -1853,13 +1846,7 @@ mod tests {
             Err(WalletError::Rejected(BillingRejection::DuplicateRequest))
         ));
         let balance = store.call(store.wallet.balance(&account, Currency::Usd));
-        assert!(matches!(
-            balance,
-            Ok(SignedMoney {
-                currency: Currency::Usd,
-                minor_units: 100
-            })
-        ));
+        assert!(matches!(balance, Ok(actual) if actual == SignedMoney::new(Currency::Usd, 100)));
     }
 
     #[test]
@@ -1881,12 +1868,6 @@ mod tests {
             Err(WalletError::Storage(PostgresError::Database(_)))
         ));
         let balance = store.call(store.wallet.balance(&account, Currency::Usd));
-        assert!(matches!(
-            balance,
-            Ok(SignedMoney {
-                currency: Currency::Usd,
-                minor_units: 100
-            })
-        ));
+        assert!(matches!(balance, Ok(actual) if actual == SignedMoney::new(Currency::Usd, 100)));
     }
 }

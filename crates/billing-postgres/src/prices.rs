@@ -43,7 +43,7 @@ impl PostgresPrices {
                 model: model.clone(),
                 reason,
             })?;
-            entries.push((ModelId(model), price));
+            entries.push((ModelId::new(model), price));
         }
         PriceBook::new(entries).map_err(|_| PostgresError::DuplicateModel)
     }
@@ -140,21 +140,14 @@ mod tests {
     }
 
     fn usage(model: &str, input: u64, cached: u64, output: u64) -> ModelUsage {
-        ModelUsage {
-            model: kernel::model::ModelId(String::from(model)),
-            tokens: TokenUsage {
-                input_tokens: input,
-                cached_input_tokens: cached,
-                output_tokens: output,
-            },
-        }
+        ModelUsage::new(
+            kernel::model::ModelId::new(String::from(model)),
+            TokenUsage::new(input, cached, output),
+        )
     }
 
     fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
+        Money::new(Currency::Usd, minor_units)
     }
 
     #[test]

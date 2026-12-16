@@ -32,6 +32,10 @@ pub struct AccountFunds {
 /// 账本与钱包表不变量校验发现的违规项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvariantViolation {
+    /// 分录的科目、方向、引用类型或客户类型无法识别。
+    UnsupportedEntry(Box<Entry>),
+    /// 未列入当前账本核对范围的币种。
+    UnsupportedCurrency(Currency),
     /// 某币种下分录借贷总额不相等。
     Unbalanced {
         /// 违规币种。
@@ -83,10 +87,13 @@ pub enum InvariantViolation {
 ///
 /// # Errors
 ///
+/// 遇到未知币种或分录时返回 `InvariantViolation::UnsupportedCurrency` 或 `InvariantViolation::UnsupportedEntry`。
 /// 合计溢出时返回 `InvariantViolation::Overflow`。
 pub fn deposits_in(entries: &[Entry], currency: Currency) -> Result<u64, InvariantViolation> {
+    currency_index(currency)?;
     let mut deposits = 0_u64;
     for entry in entries {
+        check_entry(entry)?;
         if entry.amount.currency != currency
             || entry.account != LedgerAccount::Funding
             || entry.direction != Direction::Debit
@@ -108,6 +115,7 @@ pub fn deposits_in(entries: &[Entry], currency: Currency) -> Result<u64, Invaria
 ///
 /// 同一币种的借方合计不等于贷方合计时返回 `InvariantViolation::Unbalanced`。
 /// `available + held` 不等于 `Funding` 借方合计减 `revenue` 时返回 `InvariantViolation::NotConserved`。
+/// 遇到未知币种或分录时返回 `InvariantViolation::UnsupportedCurrency` 或 `InvariantViolation::UnsupportedEntry`。
 /// 合计溢出时返回 `InvariantViolation::Overflow`。
 /// 同一币种出现两行 `CurrencyFunds` 时返回 `InvariantViolation::RepeatedCurrency`。
 /// 同一账户币种出现两行 `AccountFunds` 时返回 `InvariantViolation::RepeatedAccount`。
@@ -119,6 +127,7 @@ pub fn check_ledger(
     funds: &[CurrencyFunds],
     accounts: &[AccountFunds],
 ) -> Result<(), InvariantViolation> {
+    entries.iter().try_for_each(check_entry)?;
     for currency in [Currency::Usd, Currency::Cny] {
         let mut debits = 0_u64;
         let mut credits = 0_u64;
@@ -137,6 +146,7 @@ pub fn check_ledger(
                         .checked_add(entry.amount.minor_units)
                         .ok_or(InvariantViolation::Overflow { currency })?;
                 }
+                _ => return Err(unsupported(entry)),
             }
         }
         if debits != credits {
@@ -149,7 +159,7 @@ pub fn check_ledger(
     }
     let mut seen = [false, false];
     for row in funds {
-        let index = currency_index(row.currency);
+        let index = currency_index(row.currency)?;
         if seen[index] {
             return Err(InvariantViolation::RepeatedCurrency {
                 currency: row.currency,
@@ -181,6 +191,7 @@ fn check_accounts(entries: &[Entry], accounts: &[AccountFunds]) -> Result<(), In
             LedgerAccount::Available(account) => (account, true),
             LedgerAccount::Held(account) => (account, false),
             LedgerAccount::Revenue | LedgerAccount::Funding => continue,
+            _ => return Err(unsupported(entry)),
         };
         let key = (account.clone(), entry.amount.currency);
         if !nets.contains_key(&key) {
@@ -191,6 +202,7 @@ fn check_accounts(entries: &[Entry], accounts: &[AccountFunds]) -> Result<(), In
         let signed = match entry.direction {
             Direction::Credit => amount,
             Direction::Debit => -amount,
+            _ => return Err(unsupported(entry)),
         };
         let slot = if available_side {
             &mut net.0
@@ -205,6 +217,7 @@ fn check_accounts(entries: &[Entry], accounts: &[AccountFunds]) -> Result<(), In
     }
     let mut listed: HashSet<AccountKey> = HashSet::new();
     for row in accounts {
+        currency_index(row.currency)?;
         let key = (row.account.clone(), row.currency);
         if !listed.insert(key.clone()) {
             return Err(InvariantViolation::RepeatedAccount {
@@ -247,12 +260,14 @@ fn check_accounts(entries: &[Entry], accounts: &[AccountFunds]) -> Result<(), In
 /// # Errors
 ///
 /// 任一币种的借方合计不等于贷方合计时返回 `InvariantViolation::Unbalanced`。
+/// 遇到未知币种或分录时返回 `InvariantViolation::UnsupportedCurrency` 或 `InvariantViolation::UnsupportedEntry`。
 /// 合计溢出时返回 `InvariantViolation::Overflow`。
 pub fn request_held_flat(
     entries: &[Entry],
     account: &AccountId,
     request: &RequestId,
 ) -> Result<(), InvariantViolation> {
+    entries.iter().try_for_each(check_entry)?;
     for currency in [Currency::Usd, Currency::Cny] {
         let mut debits = 0_u64;
         let mut credits = 0_u64;
@@ -263,6 +278,7 @@ pub fn request_held_flat(
             match &entry.reference {
                 EntryRef::Request(id) if id == request => {}
                 EntryRef::Request(_) | EntryRef::Credit(_) => continue,
+                _ => return Err(unsupported(entry)),
             }
             let LedgerAccount::Held(holder) = &entry.account else {
                 continue;
@@ -281,6 +297,7 @@ pub fn request_held_flat(
                         .checked_add(entry.amount.minor_units)
                         .ok_or(InvariantViolation::Overflow { currency })?;
                 }
+                _ => return Err(unsupported(entry)),
             }
         }
         if debits != credits {
@@ -294,10 +311,44 @@ pub fn request_held_flat(
     Ok(())
 }
 
-fn currency_index(currency: Currency) -> usize {
+fn unsupported(entry: &Entry) -> InvariantViolation {
+    InvariantViolation::UnsupportedEntry(Box::new(entry.clone()))
+}
+
+fn check_entry(entry: &Entry) -> Result<(), InvariantViolation> {
+    currency_index(entry.amount.currency)?;
+    if let Some(basis) = &entry.basis {
+        if !crate::posting::known_customer(basis.customer) {
+            return Err(unsupported(entry));
+        }
+        for rates in [basis.cost, basis.selling] {
+            for price in [rates.input, rates.cached_input, rates.output] {
+                if currency_index(price.currency).is_err() {
+                    return Err(unsupported(entry));
+                }
+            }
+        }
+    }
+    if matches!(
+        entry.account,
+        LedgerAccount::Available(_)
+            | LedgerAccount::Held(_)
+            | LedgerAccount::Revenue
+            | LedgerAccount::Funding
+    ) && matches!(entry.reference, EntryRef::Request(_) | EntryRef::Credit(_))
+        && matches!(entry.direction, Direction::Debit | Direction::Credit)
+    {
+        Ok(())
+    } else {
+        Err(unsupported(entry))
+    }
+}
+
+fn currency_index(currency: Currency) -> Result<usize, InvariantViolation> {
     match currency {
-        Currency::Usd => 0,
-        Currency::Cny => 1,
+        Currency::Usd => Ok(0),
+        Currency::Cny => Ok(1),
+        _ => Err(InvariantViolation::UnsupportedCurrency(currency)),
     }
 }
 
@@ -324,10 +375,7 @@ mod tests {
     }
 
     fn money(currency: Currency, minor_units: u64) -> Money {
-        Money {
-            currency,
-            minor_units,
-        }
+        Money::new(currency, minor_units)
     }
 
     fn funds(currency: Currency, available: i128, held: u64, revenue: u64) -> CurrencyFunds {
@@ -349,26 +397,26 @@ mod tests {
     }
 
     fn funded(account: &AccountId, id: &str, amount: Money) -> Vec<Entry> {
-        let reference = EntryRef::Credit(CreditId(String::from(id)));
+        let reference = EntryRef::Credit(CreditId::new(String::from(id)));
         vec![
-            Entry {
-                reference: reference.clone(),
-                account: LedgerAccount::Funding,
-                key: None,
-                direction: Direction::Debit,
+            Entry::new(
+                reference.clone(),
+                LedgerAccount::Funding,
+                None,
+                Direction::Debit,
                 amount,
-                at: UnixMillis(0),
-                basis: None,
-            },
-            Entry {
+                UnixMillis::new(0),
+                None,
+            ),
+            Entry::new(
                 reference,
-                account: LedgerAccount::Available(account.clone()),
-                key: None,
-                direction: Direction::Credit,
+                LedgerAccount::Available(account.clone()),
+                None,
+                Direction::Credit,
                 amount,
-                at: UnixMillis(0),
-                basis: None,
-            },
+                UnixMillis::new(0),
+                None,
+            ),
         ]
     }
 
@@ -384,12 +432,9 @@ mod tests {
             key,
             cap: None,
             amount: money(Currency::Usd, amount),
-            at: UnixMillis(1),
+            at: UnixMillis::new(1),
             balance: Some(WalletSnapshot {
-                available: SignedMoney {
-                    currency: Currency::Usd,
-                    minor_units: 100,
-                },
+                available: SignedMoney::new(Currency::Usd, 100),
                 held: money(Currency::Usd, 0),
             }),
             existing: None,
@@ -402,9 +447,9 @@ mod tests {
 
     fn ids() -> (AccountId, RequestId, KeyId) {
         (
-            AccountId(String::from("acct")),
-            RequestId(String::from("req")),
-            KeyId(String::from("key")),
+            AccountId::new(String::from("acct")),
+            RequestId::new(String::from("req")),
+            KeyId::new(String::from("key")),
         )
     }
 
@@ -425,7 +470,7 @@ mod tests {
             account: &account,
             request: &request,
             amount: money(Currency::Usd, 25),
-            at: UnixMillis(2),
+            at: UnixMillis::new(2),
             balance: held.balance,
             existing: Some(ExistingHold::Open(OpenHold {
                 key: key.clone(),
@@ -442,7 +487,7 @@ mod tests {
             std::slice::from_ref(&usd_row)
         )
         .is_ok());
-        let other = AccountId(String::from("cny-acct"));
+        let other = AccountId::new(String::from("cny-acct"));
         entries.extend(funded(&other, "c-cny", money(Currency::Cny, 10)));
         assert!(check_ledger(
             &entries,
@@ -457,22 +502,19 @@ mod tests {
 
     #[test]
     fn held_flat_counts_only_this_request_and_names_its_currency() {
-        let account = AccountId(String::from("acct"));
-        let key = KeyId(String::from("key"));
-        let cny_request = RequestId(String::from("cny-req"));
-        let usd_request = RequestId(String::from("usd-req"));
+        let account = AccountId::new(String::from("acct"));
+        let key = KeyId::new(String::from("key"));
+        let cny_request = RequestId::new(String::from("cny-req"));
+        let usd_request = RequestId::new(String::from("usd-req"));
         let cny_hold = must(post_hold(&HoldRequest {
             account: &account,
             request: &cny_request,
             key: &key,
             cap: None,
             amount: money(Currency::Cny, 30),
-            at: UnixMillis(1),
+            at: UnixMillis::new(1),
             balance: Some(WalletSnapshot {
-                available: SignedMoney {
-                    currency: Currency::Cny,
-                    minor_units: 100,
-                },
+                available: SignedMoney::new(Currency::Cny, 100),
                 held: money(Currency::Cny, 0),
             }),
             existing: None,
@@ -487,12 +529,9 @@ mod tests {
             key: &key,
             cap: None,
             amount: money(Currency::Usd, 40),
-            at: UnixMillis(2),
+            at: UnixMillis::new(2),
             balance: Some(WalletSnapshot {
-                available: SignedMoney {
-                    currency: Currency::Usd,
-                    minor_units: 100,
-                },
+                available: SignedMoney::new(Currency::Usd, 100),
                 held: money(Currency::Usd, 0),
             }),
             existing: None,
@@ -504,7 +543,7 @@ mod tests {
         let usd_release = must(post_release(&ReleaseRequest {
             account: &account,
             request: &usd_request,
-            at: UnixMillis(3),
+            at: UnixMillis::new(3),
             balance: usd_hold.balance,
             existing: Some(ExistingHold::Open(OpenHold {
                 key: key.clone(),
@@ -548,7 +587,7 @@ mod tests {
         let released = must(post_release(&ReleaseRequest {
             account: &account,
             request: &request,
-            at: UnixMillis(3),
+            at: UnixMillis::new(3),
             balance: held.balance,
             existing: Some(ExistingHold::Open(OpenHold {
                 key,
@@ -590,7 +629,7 @@ mod tests {
 
     #[test]
     fn deposits_come_from_funding_debits_only() {
-        let account = AccountId(String::from("acct"));
+        let account = AccountId::new(String::from("acct"));
         let mut entries = funded(&account, "c-1", money(Currency::Usd, 100));
         entries.extend(funded(&account, "c-2", money(Currency::Usd, 5)));
         entries.extend(funded(&account, "c-3", money(Currency::Cny, 9)));
@@ -609,7 +648,7 @@ mod tests {
 
     #[test]
     fn a_balance_without_a_funding_entry_is_not_conserved() {
-        let account = AccountId(String::from("acct"));
+        let account = AccountId::new(String::from("acct"));
         let entries = funded(&account, "c-1", money(Currency::Usd, 100));
         let balances = [row(&account, Currency::Usd, 100, 0)];
         assert!(check_ledger(&entries, &[funds(Currency::Usd, 100, 0, 0)], &balances).is_ok());
@@ -632,7 +671,7 @@ mod tests {
     #[test]
     fn each_account_must_match_its_available_and_held_entries() {
         let (account, request, key) = ids();
-        let other = AccountId(String::from("other"));
+        let other = AccountId::new(String::from("other"));
         let held = open_hold(&account, &request, &key, 40);
         let mut entries = funded(&account, "c-1", money(Currency::Usd, 100));
         entries.extend(held.entries);
@@ -704,25 +743,25 @@ mod tests {
                 currency: Currency::Usd
             })
         );
-        let ghost = AccountId(String::from("ghost"));
-        let mut stray = vec![Entry {
-            reference: EntryRef::Request(request),
-            account: LedgerAccount::Held(ghost.clone()),
-            key: None,
-            direction: Direction::Credit,
-            amount: money(Currency::Usd, 3),
-            at: UnixMillis(1),
-            basis: None,
-        }];
-        stray.push(Entry {
-            reference: EntryRef::Credit(CreditId(String::from("x"))),
-            account: LedgerAccount::Funding,
-            key: None,
-            direction: Direction::Debit,
-            amount: money(Currency::Usd, 3),
-            at: UnixMillis(1),
-            basis: None,
-        });
+        let ghost = AccountId::new(String::from("ghost"));
+        let mut stray = vec![Entry::new(
+            EntryRef::Request(request),
+            LedgerAccount::Held(ghost.clone()),
+            None,
+            Direction::Credit,
+            money(Currency::Usd, 3),
+            UnixMillis::new(1),
+            None,
+        )];
+        stray.push(Entry::new(
+            EntryRef::Credit(CreditId::new(String::from("x"))),
+            LedgerAccount::Funding,
+            None,
+            Direction::Debit,
+            money(Currency::Usd, 3),
+            UnixMillis::new(1),
+            None,
+        ));
         assert_eq!(
             check_ledger(&stray, &[funds(Currency::Usd, 0, 3, 0)], &[]),
             Err(InvariantViolation::HeldMismatch {
@@ -738,22 +777,22 @@ mod tests {
         direction: Direction,
         amount: Money,
     ) -> Entry {
-        Entry {
+        Entry::new(
             reference,
-            account: LedgerAccount::Held(account.clone()),
-            key: None,
+            LedgerAccount::Held(account.clone()),
+            None,
             direction,
             amount,
-            at: UnixMillis(1),
-            basis: None,
-        }
+            UnixMillis::new(1),
+            None,
+        )
     }
 
     #[test]
     fn request_held_flat_reads_one_request_and_one_currency_at_a_time() {
-        let account = AccountId(String::from("acct"));
-        let first = RequestId(String::from("a"));
-        let second = RequestId(String::from("b"));
+        let account = AccountId::new(String::from("acct"));
+        let first = RequestId::new(String::from("a"));
+        let second = RequestId::new(String::from("b"));
         let by = |id: &RequestId| EntryRef::Request(id.clone());
         let entries = vec![
             held(
@@ -788,7 +827,7 @@ mod tests {
             ),
             held(
                 &account,
-                EntryRef::Credit(CreditId(String::from("a"))),
+                EntryRef::Credit(CreditId::new(String::from("a"))),
                 Direction::Credit,
                 money(Currency::Usd, 9),
             ),

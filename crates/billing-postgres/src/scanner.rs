@@ -172,11 +172,11 @@ impl<C: Clock + Send + Sync, L: HoldUsageLookup> HoldScanner<'_, C, L> {
     /// # Errors
     /// 无法列出未结束冻结时返回 [`PostgresError`]。
     pub async fn scan_once(&self, now: UnixMillis) -> Result<ScanReport, PostgresError> {
-        let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
+        let cutoff = UnixMillis::new(now.0.saturating_sub(SETTLE_AGE_MILLIS));
         let holds = match self.wallet.open_holds_created_before(cutoff).await {
             Ok(holds) => holds,
             Err(WalletError::Storage(inner)) => return Err(inner),
-            Err(WalletError::Rejected(_)) => return Err(PostgresError::UnknownHold),
+            Err(other) => return Err(PostgresError::HoldList(Box::new(other))),
         };
         let mut report = ScanReport {
             scanned: holds.len(),
@@ -345,7 +345,7 @@ mod tests {
     }
     fn basis_v(version: &str) -> PricingBasis {
         let mut basis = sample_basis();
-        basis.price = SellingPriceVersionId(version.into());
+        basis.price = SellingPriceVersionId::new(version.into());
         basis
     }
     fn resolved_usage(minor: u64) -> ResolvedHoldUsage {
