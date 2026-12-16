@@ -1,3 +1,5 @@
+//! The domain emits an ordered debit/credit pair for every movement. Validate
+//! pairs separately: an unrelated surplus must never hide a missing opposite leg.
 use billing::errors::{BillingRejection, WalletError};
 use billing::model::{
     Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, PendingHold, PricingBasis,
@@ -126,6 +128,13 @@ fn migrations() -> Vec<Migration> {
             "hold_settlement_contexts".into(),
             MigrationType::Simple,
             include_str!("../migrations/0011_hold_settlement_contexts.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            12,
+            "append_only_history".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0012_append_only_history.sql").into_sql_str(),
             false,
         ),
     ]
@@ -352,6 +361,9 @@ pub(super) async fn settle_in(
         existing: Some(existing),
     }))?;
     let validated = basis::ValidatedBasis::validate(basis)?;
+    if !balanced(&posted.entries) {
+        return Err(rejected(BillingRejection::Unbalanced));
+    }
     write_balance(tx, account, posted.balance).await?;
     set_hold_state(tx, account, request, "settled").await?;
     if !posted.entries.is_empty() {
@@ -380,6 +392,12 @@ async fn release_in(
         return Err(reject_closed(None));
     };
     let currency = open_currency(&existing, &stored, hold)?;
+    if context::lock_context(tx, account, request)
+        .await?
+        .is_some_and(|ctx| ctx.resolved_amount.is_some())
+    {
+        return Err(WalletError::Storage(PostgresError::UnknownEntry));
+    }
     let Some(balance) = lock_balance(tx, account, currency).await? else {
         return Err(WalletError::Storage(PostgresError::MissingBalance));
     };
@@ -612,6 +630,31 @@ async fn set_hold_state(
     Ok(())
 }
 
+fn balanced(entries: &[Entry]) -> bool {
+    let (pairs, rest) = entries.as_chunks::<2>();
+    rest.is_empty()
+        && pairs.iter().all(|[d, c]| {
+            use LedgerAccount::{Available, Funding, Held, Revenue};
+            let accounts = match (&d.account, &c.account, &d.reference) {
+                (Funding, Available(_), EntryRef::Credit(_))
+                | (Held(_), Revenue, EntryRef::Request(_)) => true,
+                (Held(a), Available(b), EntryRef::Request(_))
+                | (Available(a), Held(b), EntryRef::Request(_)) => a == b,
+                _ => false,
+            };
+            accounts
+                && d.direction == Direction::Debit
+                && c.direction == Direction::Credit
+                && d.reference == c.reference
+                && d.key == c.key
+                && d.at == c.at
+                && d.amount == c.amount
+                && d.basis == c.basis
+                && d.amount.minor_units > 0
+                && i64::try_from(d.amount.minor_units).is_ok()
+        })
+}
+
 pub(super) async fn insert_entries(
     tx: &mut Tx<'_>,
     entries: &[Entry],
@@ -621,6 +664,9 @@ pub(super) async fn insert_entries(
         if validated.iter().all(|known| known.as_basis() != basis) {
             validated.push(basis::ValidatedBasis::validate(basis)?);
         }
+    }
+    if !balanced(entries) {
+        return Err(rejected(BillingRejection::Unbalanced));
     }
     let mut saved: Vec<(&PricingBasis, i64)> = Vec::new();
     for item in validated {
@@ -1254,11 +1300,83 @@ mod tests {
         }
     }
 
+    fn legacy_store() -> (TokioDrive, PgContract) {
+        let drive = TokioDrive::start();
+        let handle = drive.runtime.handle().clone();
+        let pool = handle.block_on(schema_pool(&database_url()));
+        let previous = super::migrations().into_iter().take(11).collect();
+        if let Err(error) = handle.block_on(super::run_migrations(&pool, previous)) {
+            panic!("{error:?}");
+        }
+        let wallet = PostgresWallet::new(pool, TestClock::new(UnixMillis(0)));
+        (drive, PgContract { wallet, handle })
+    }
+
+    #[test]
+    fn upgraded_wallet_only_appends_to_history_and_rolls_back_illegal_changes() {
+        let (_drive, store) = legacy_store();
+        let a = AccountId("frozen".into());
+        let usd = |minor_units| Money {
+            currency: Currency::Usd,
+            minor_units,
+        };
+        let id = CreditId("initial".into());
+        assert!(store
+            .call(store.wallet.open_account(&a, Currency::Usd))
+            .is_ok());
+        assert!(matches!(
+            store.call(store.wallet.credit(&a, &id, usd(100))),
+            Ok(Credited::Applied)
+        ));
+        let before = store.entries();
+        for _ in 0..2 {
+            assert!(store
+                .call(PostgresWallet::<TestClock>::migrate(&store.wallet.pool))
+                .is_ok());
+        }
+        assert_eq!(store.entries(), before);
+        for sql in [
+            "UPDATE entries SET amount = amount+1",
+            "DELETE FROM entries WHERE account_kind='funding'",
+            "TRUNCATE entries",
+            "UPDATE credits SET amount=amount+1",
+            "DELETE FROM credits",
+            "TRUNCATE credits CASCADE",
+            "UPDATE settlement_bases SET channel='other'",
+            "DELETE FROM settlement_bases",
+            "TRUNCATE settlement_bases CASCADE",
+        ] {
+            match store.call(sqlx::query(sql).execute(&store.wallet.pool)) {
+                Err(sqlx::Error::Database(error)) => {
+                    assert_eq!(error.code().as_deref(), Some("55000"), "{sql}");
+                }
+                other => panic!("{sql} accepted or unexpected failure: {other:?}"),
+            }
+        }
+        let changes = sqlx::raw_sql(
+            "UPDATE balances SET available=0 WHERE account='frozen'; DELETE FROM entries",
+        );
+        match store.call(changes.execute(&store.wallet.pool)) {
+            Err(sqlx::Error::Database(error)) => assert_eq!(error.code().as_deref(), Some("55000")),
+            other => panic!("invalid transaction result: {other:?}"),
+        }
+        assert_eq!(books(&store), Ok(()));
+        assert_eq!(store.entries(), before);
+        assert!(matches!(
+            store.call(store.wallet.credit(&a, &id, usd(100))),
+            Ok(Credited::AlreadyApplied)
+        ));
+        assert!(matches!(
+            store.call(store.wallet.credit(&a, &CreditId("next".into()), usd(10))),
+            Ok(Credited::Applied)
+        ));
+        assert_eq!(store.entries().len(), 4);
+        assert_eq!(books(&store), Ok(()));
+    }
+
     #[test]
     fn the_ledger_check_catches_a_tampered_wallet() {
-        let url = database_url();
-        let drive = TokioDrive::start();
-        let store = drive_open(&url, drive.runtime.handle());
+        let (_drive, store) = legacy_store();
         let first = AccountId(String::from("t1"));
         let second = AccountId(String::from("t2"));
         let key = KeyId(String::from("tamper-key"));
@@ -1339,6 +1457,9 @@ mod tests {
             &store,
             "DELETE FROM entries WHERE reference = 'c-2' AND account_kind = 'funding'",
         );
+        assert!(store
+            .call(PostgresWallet::<TestClock>::migrate(&store.wallet.pool))
+            .is_ok());
         assert_eq!(
             books(&store),
             Err(billing_domain::InvariantViolation::Unbalanced {
@@ -1372,6 +1493,33 @@ mod tests {
     }
 
     #[test]
+    fn unpaired_cross_currency_and_mismatched_entries_fail_before_insertion() {
+        let drive = TokioDrive::start();
+        let store = drive_open(&database_url(), drive.runtime.handle());
+        let pair = billing_domain::credit_entries(
+            &AccountId("audit".into()),
+            &kernel::model::CreditId("invoice".into()),
+            usd(17),
+            UnixMillis(7),
+        );
+        let mut mixed = pair.clone();
+        mixed[1].amount.currency = Currency::Cny;
+        let mut altered = pair.clone();
+        altered[1].amount.minor_units -= 1;
+        store.call(async {
+            let mut tx = store.wallet.pool.begin().await.expect("transaction");
+            for entries in [&pair[..1], &pair[1..], &mixed, &altered] {
+                assert!(matches!(
+                    super::insert_entries(&mut tx, entries).await,
+                    Err(WalletError::Rejected(BillingRejection::Unbalanced))
+                ));
+            }
+            tx.commit().await.expect("no writes");
+        });
+        assert_eq!(store.entries(), [] as [billing::model::Entry; 0]);
+    }
+
+    #[test]
     fn insert_entries_links_each_entry_to_its_own_basis() {
         use billing::model::{Direction, Entry, EntryRef, LedgerAccount};
         let url = database_url();
@@ -1398,7 +1546,17 @@ mod tests {
             entry(None),
             entry(Some(&second)),
             entry(Some(&first)),
-        ];
+        ]
+        .into_iter()
+        .flat_map(|credit| {
+            let debit = Entry {
+                direction: Direction::Debit,
+                account: LedgerAccount::Held(AccountId("a".into())),
+                ..credit.clone()
+            };
+            [debit, credit]
+        })
+        .collect::<Vec<_>>();
         let rows = store.call(async {
             let mut tx = store.wallet.pool.begin().await.expect("begin");
             super::insert_entries(&mut tx, &entries)

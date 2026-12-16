@@ -162,6 +162,9 @@ async fn credit_in(
         Ok(CreditPosting::Apply(applied)) => applied,
         Err(reason) => return Err(FundingError::Rejected(reason)),
     };
+    if applied.entries.len() != 2 || !super::balanced(&applied.entries) {
+        return Err(FundingError::Storage(PostgresError::UnknownEntry));
+    }
     let funded = applied.row;
     sqlx::query(
         "UPDATE balances SET available = $3, deposited = $4 WHERE account = $1 AND currency = $2",
