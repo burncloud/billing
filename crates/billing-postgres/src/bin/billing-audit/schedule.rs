@@ -315,7 +315,6 @@ mod tests {
             sqlx::query("INSERT INTO balances VALUES ('a','usd',0,0,0)")
                 .execute(&pool)
                 .await?;
-            // Keep the scheduler's control writes local to this test transaction.
             let mut db = pool.begin().await?;
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *db)
