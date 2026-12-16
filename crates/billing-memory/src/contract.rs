@@ -470,7 +470,7 @@ fn concurrent_holds_cannot_share_one_request<S: WalletContract, D: DriveWallet +
         lost,
         Err(WalletError::Rejected(BillingRejection::DuplicateRequest))
     ));
-    let wrong = HoldId(String::from("not-the-winner"));
+    let wrong = HoldId::new(String::from("not-the-winner"));
     assert_ne!(token, wrong);
     let mismatch = drive.run(Wallet::release(store, &account, &request, &wrong));
     assert!(matches!(
@@ -683,24 +683,24 @@ fn credit_pair(
 ) -> [Entry; 2] {
     let reference = EntryRef::Credit(id.clone());
     [
-        Entry {
-            reference: reference.clone(),
-            account: LedgerAccount::Funding,
-            key: None,
-            direction: Direction::Debit,
-            amount: usd(minor),
-            at: millis(at),
-            basis: None,
-        },
-        Entry {
+        Entry::new(
+            reference.clone(),
+            LedgerAccount::Funding,
+            None,
+            Direction::Debit,
+            usd(minor),
+            millis(at),
+            None,
+        ),
+        Entry::new(
             reference,
-            account: LedgerAccount::Available(account.clone()),
-            key: None,
-            direction: Direction::Credit,
-            amount: usd(minor),
-            at: millis(at),
-            basis: None,
-        },
+            LedgerAccount::Available(account.clone()),
+            None,
+            Direction::Credit,
+            usd(minor),
+            millis(at),
+            None,
+        ),
     ]
 }
 
@@ -843,15 +843,16 @@ fn open_holds_keep_saved_ids_in_order<S: WalletContract, D: DriveWallet>(store: 
         &sample_basis(),
     )));
     assert_eq!(open_before(100), []);
-    let row =
-        |account: &AccountId, request: &str, hold: HoldId, amount: u64, at: u64| PendingHold {
+    let row = |account: &AccountId, request: &str, hold: HoldId, amount: u64, at: u64| {
+        PendingHold::new(
             hold,
-            account: account.clone(),
-            request: request_id(request),
-            key: key.clone(),
-            amount: usd(amount),
-            created_at: millis(at),
-        };
+            account.clone(),
+            request_id(request),
+            key.clone(),
+            usd(amount),
+            millis(at),
+        )
+    };
     let listed = open_before(150);
     assert_eq!(
         listed,
@@ -918,7 +919,7 @@ fn hold_token_matches_only_its_open_hold<S: WalletContract, D: DriveWallet>(stor
     let account = account_id("token");
     let key = key_id("token-key");
     let request = request_id("token-req");
-    let wrong = HoldId(String::from("not-this-hold"));
+    let wrong = HoldId::new(String::from("not-this-hold"));
     must(store.deposit(&account, usd(100)));
     let missing = drive.run(Wallet::release(store, &account, &request, &wrong));
     assert!(matches!(
@@ -1389,17 +1390,11 @@ fn over_hold_settlement_counts_toward_key_spent_and_blocks_next_cap_hold<
 }
 
 fn usd_cap(since: u64, limit: u64) -> KeyCap {
-    KeyCap {
-        since: millis(since),
-        limit: usd(limit),
-    }
+    KeyCap::new(millis(since), usd(limit))
 }
 
 fn cny(minor_units: u64) -> Money {
-    Money {
-        currency: Currency::Cny,
-        minor_units,
-    }
+    Money::new(Currency::Cny, minor_units)
 }
 
 fn must<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
@@ -1419,23 +1414,15 @@ fn joined<T>(result: thread::Result<T>) -> T {
 /// 契约场景结算时用的计价依据。售价是进价加百分之五。
 #[must_use]
 pub fn sample_basis() -> PricingBasis {
-    PricingBasis {
-        channel: ChannelId(String::from("ch-a")),
-        model: ModelId(String::from("gpt-4o-mini")),
-        price: SellingPriceVersionId(String::from("sp-1")),
-        cost: TokenPrices {
-            input: usd(100),
-            cached_input: usd(20),
-            output: usd(400),
-        },
-        selling: TokenPrices {
-            input: usd(105),
-            cached_input: usd(21),
-            output: usd(420),
-        },
-        customer: CustomerType::Quality,
-        at: millis(9),
-    }
+    PricingBasis::new(
+        ChannelId::new(String::from("ch-a")),
+        ModelId::new(String::from("gpt-4o-mini")),
+        SellingPriceVersionId::new(String::from("sp-1")),
+        TokenPrices::new(usd(100), usd(20), usd(400)),
+        TokenPrices::new(usd(105), usd(21), usd(420)),
+        CustomerType::Quality,
+        millis(9),
+    )
 }
 
 #[cfg(test)]

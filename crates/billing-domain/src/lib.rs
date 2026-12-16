@@ -10,8 +10,8 @@ mod pricing;
 pub use billing::errors::{FundingError, FundingRejection};
 pub use billing::model::{Credited, Opened, PendingHold};
 pub use funding::{
-    check_funding_currency, credit_entries, post_credit, CreditApplied, CreditPosting,
-    CreditRequest, FundingRow,
+    check_credit_input, check_funding_currency, credit_entries, post_credit, CreditApplied,
+    CreditPosting, CreditRequest, FundingRow,
 };
 pub use invariant::{
     check_ledger, deposits_in, request_held_flat, AccountFunds, CurrencyFunds, InvariantViolation,

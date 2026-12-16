@@ -3,8 +3,8 @@ use std::future::Future;
 use billing::model::HoldId;
 use billing::ports::Funding;
 use billing_domain::{
-    check_funding_currency, post_credit, CreditPosting, CreditRequest, Credited, FundingError,
-    FundingRejection, FundingRow, Opened, PendingHold,
+    check_credit_input, check_funding_currency, post_credit, CreditPosting, CreditRequest,
+    Credited, FundingError, FundingRejection, FundingRow, Opened, PendingHold,
 };
 use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
 use kernel::ports::Clock;
@@ -30,7 +30,7 @@ impl<C: Clock + Sync> PostgresWallet<C> {
             "INSERT INTO balances (account, currency, available, held, deposited) VALUES ($1, $2, 0, 0, 0) ON CONFLICT DO NOTHING",
         )
         .bind(account.0.as_str())
-        .bind(currency_code(currency))
+        .bind(currency_code(currency).map_err(FundingError::Storage)?)
         .execute(&self.pool)
         .await
         .map_err(credit_storage)?;
@@ -75,14 +75,14 @@ impl<C: Clock + Sync> PostgresWallet<C> {
         let mut pending = Vec::new();
         for row in rows {
             let currency: String = row.try_get("currency").map_err(database)?;
-            pending.push(PendingHold {
-                hold: HoldId(row.try_get("hold_token").map_err(database)?),
-                account: AccountId(row.try_get("account").map_err(database)?),
-                request: RequestId(row.try_get("request").map_err(database)?),
-                key: KeyId(row.try_get("hold_key").map_err(database)?),
-                amount: money(parse_currency(&currency)?, unsigned(&row, "amount")?),
-                created_at: UnixMillis(unsigned(&row, "created_at")?),
-            });
+            pending.push(PendingHold::new(
+                HoldId::new(row.try_get("hold_token").map_err(database)?),
+                AccountId::new(row.try_get("account").map_err(database)?),
+                RequestId::new(row.try_get("request").map_err(database)?),
+                KeyId::new(row.try_get("hold_key").map_err(database)?),
+                money(parse_currency(&currency)?, unsigned(&row, "amount")?),
+                UnixMillis::new(unsigned(&row, "created_at")?),
+            ));
         }
         Ok(pending)
     }
@@ -116,11 +116,14 @@ async fn credit_in(
     credit: &CreditId,
     amount: Money,
 ) -> Result<Credited, FundingError<PostgresError>> {
+    check_credit_input(credit, amount).map_err(FundingError::Rejected)?;
+    let code = currency_code(amount.currency)
+        .map_err(|_| FundingError::Rejected(FundingRejection::UnsupportedCurrency))?;
     let row = sqlx::query(
         "SELECT available, held, deposited FROM balances WHERE account = $1 AND currency = $2 FOR UPDATE",
     )
     .bind(account.0.as_str())
-    .bind(currency_code(amount.currency))
+    .bind(code)
     .fetch_optional(&mut **tx)
     .await
     .map_err(credit_storage)?;
@@ -170,7 +173,7 @@ async fn credit_in(
         "UPDATE balances SET available = $3, deposited = $4 WHERE account = $1 AND currency = $2",
     )
     .bind(account.0.as_str())
-    .bind(currency_code(amount.currency))
+    .bind(code)
     .bind(funded.available)
     .bind(signed(funded.deposited)?)
     .execute(&mut **tx)
@@ -181,7 +184,7 @@ async fn credit_in(
     )
     .bind(account.0.as_str())
     .bind(credit.0.as_str())
-    .bind(currency_code(amount.currency))
+    .bind(code)
     .bind(signed(amount.minor_units)?)
     .bind(
         i64::try_from(now.0)

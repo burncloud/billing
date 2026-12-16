@@ -72,7 +72,7 @@ mod tests {
     use crate::pricing::NanosPerMillionTokens;
 
     fn model(name: &str) -> ModelId {
-        ModelId(String::from(name))
+        ModelId::new(String::from(name))
     }
 
     fn price(input: u64, cached_input: u64, output: u64) -> ModelPrice {
@@ -109,21 +109,14 @@ mod tests {
         cached_input_tokens: u64,
         output_tokens: u64,
     ) -> ModelUsage {
-        ModelUsage {
-            model: model(name),
-            tokens: TokenUsage {
-                input_tokens,
-                cached_input_tokens,
-                output_tokens,
-            },
-        }
+        ModelUsage::new(
+            model(name),
+            TokenUsage::new(input_tokens, cached_input_tokens, output_tokens),
+        )
     }
 
     fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
+        Money::new(Currency::Usd, minor_units)
     }
 
     #[test]

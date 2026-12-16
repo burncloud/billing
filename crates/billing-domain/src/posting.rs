@@ -2,7 +2,9 @@ use billing::errors::{BillingRejection, WalletError};
 use billing::model::{
     Direction, Entry, EntryRef, KeyCap, LedgerAccount, PricingBasis, DEFAULT_USD_OVERDRAFT_LIMIT,
 };
-use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
+use kernel::model::{
+    AccountId, Currency, CustomerType, KeyId, Money, RequestId, SignedMoney, UnixMillis,
+};
 
 /// 账户在单一币种下的余额快照。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,8 @@ pub enum StorageFault {
     MissingBalance,
     /// 余额行上的冻结额小于当前待结束冻结的金额。
     HeldBelowOpen,
+    /// 计价依据中的客户类型未被当前版本识别。
+    UnsupportedCustomer(CustomerType),
 }
 
 /// 金额为 0 的分录不写进 `entries`。
@@ -170,7 +174,7 @@ pub fn post_hold(request: &HoldRequest<'_>) -> Result<Posted, WalletError<Storag
 }
 
 /// 按实际金额结算冻结；实际金额大于冻结额时从可用余额补扣，允许 USD 账户进入小额负余额（下限 `-$5.00`，即 `-5_000_000_000` 纳单位）。
-/// 依 `next` `0.10.0` 的 `Wallet::settle` 契约，实际用量已发生，`settle` 不因密钥 `KeyCap` 拒结或封顶，而是将完整实际金额记入 `Revenue` 分录计入 `Wallet::spent`，超过 `KeyCap` 后由后续 `Wallet::hold` 返回 `LimitExceeded` 阻断。
+/// 依 `next` `0.11.0` 的 `Wallet::settle` 契约，实际用量已发生，`settle` 不因密钥 `KeyCap` 拒结或封顶，而是将完整实际金额记入 `Revenue` 分录计入 `Wallet::spent`，超过 `KeyCap` 后由后续 `Wallet::hold` 返回 `LimitExceeded` 阻断。
 /// 写出的分录不带计价依据（`basis` 为 `None`）；钱包结算用 [`post_settle_priced`]。
 ///
 /// # Errors
@@ -229,7 +233,7 @@ pub fn post_settle(request: &SettleRequest<'_>) -> Result<Posted, WalletError<St
             return Err(rejected(BillingRejection::Overflow));
         }
         let extra = request.amount.minor_units - open.amount.minor_units;
-        let floor = -i128::from(overdraft_limit(currency));
+        let floor = -i128::from(overdraft_limit(currency)?);
         let next = i128::from(request.balance.available.minor_units) - i128::from(extra);
         if next < floor {
             return Err(rejected(BillingRejection::OverdraftLimitExceeded));
@@ -292,11 +296,19 @@ pub fn validate_pricing_basis(basis: &PricingBasis) -> Result<(), BillingRejecti
     Ok(())
 }
 
+pub(crate) fn known_customer(customer: CustomerType) -> bool {
+    matches!(
+        customer,
+        CustomerType::Cheapest | CustomerType::Stable | CustomerType::Quality
+    )
+}
+
 /// 与 [`post_settle`] 判定相同，并校验 `basis` 的单价币种与可表示范围；写出的每一条分录的 `basis` 都是 `Some(basis)`，与传入值相同。`Wallet::settle` 的实现用它。
 ///
 /// # Errors
 ///
-/// 同 [`post_settle`]；通过后再按 [`validate_pricing_basis`] 校验 `basis`，不合法时返回
+/// 同 [`post_settle`]。未知客户类型返回 `StorageFault::UnsupportedCustomer`。
+/// 通过后再按 [`validate_pricing_basis`] 校验 `basis`，不合法时返回
 /// `WalletError::Rejected(BillingRejection::UnsupportedCurrency)` 或
 /// `WalletError::Rejected(BillingRejection::Overflow)`。
 pub fn post_settle_priced(
@@ -304,6 +316,11 @@ pub fn post_settle_priced(
     basis: &PricingBasis,
 ) -> Result<Posted, WalletError<StorageFault>> {
     let mut posted = post_settle(request)?;
+    if !known_customer(basis.customer) {
+        return Err(WalletError::Storage(StorageFault::UnsupportedCustomer(
+            basis.customer,
+        )));
+    }
     validate_pricing_basis(basis).map_err(rejected)?;
     for entry in &mut posted.entries {
         entry.basis = Some(basis.clone());
@@ -390,6 +407,9 @@ fn snapshot_currency(
     balance: WalletSnapshot,
     amount: Money,
 ) -> Result<Currency, WalletError<StorageFault>> {
+    if !matches!(amount.currency, Currency::Usd | Currency::Cny) {
+        return Err(rejected(BillingRejection::UnsupportedCurrency));
+    }
     if balance.available.currency != amount.currency || balance.held.currency != amount.currency {
         return Err(rejected(BillingRejection::CurrencyMismatch));
     }
@@ -408,48 +428,43 @@ pub(crate) fn push_pair(
     if amount.minor_units == 0 {
         return;
     }
-    entries.push(Entry {
-        reference: reference.clone(),
-        account: debit,
-        key: key.clone(),
-        direction: Direction::Debit,
+    entries.push(Entry::new(
+        reference.clone(),
+        debit,
+        key.clone(),
+        Direction::Debit,
         amount,
         at,
-        basis: None,
-    });
-    entries.push(Entry {
-        reference: reference.clone(),
-        account: credit,
+        None,
+    ));
+    entries.push(Entry::new(
+        reference.clone(),
+        credit,
         key,
-        direction: Direction::Credit,
+        Direction::Credit,
         amount,
         at,
-        basis: None,
-    });
+        None,
+    ));
 }
 
-const fn overdraft_limit(currency: Currency) -> u64 {
+fn overdraft_limit(currency: Currency) -> Result<u64, WalletError<StorageFault>> {
     match currency {
-        Currency::Usd => DEFAULT_USD_OVERDRAFT_LIMIT,
-        Currency::Cny => 0,
+        Currency::Usd => Ok(DEFAULT_USD_OVERDRAFT_LIMIT),
+        Currency::Cny => Ok(0),
+        _ => Err(rejected(BillingRejection::UnsupportedCurrency)),
     }
 }
 
 fn snapshot(currency: Currency, available: i64, held: u64) -> WalletSnapshot {
     WalletSnapshot {
-        available: SignedMoney {
-            currency,
-            minor_units: available,
-        },
+        available: SignedMoney::new(currency, available),
         held: money(currency, held),
     }
 }
 
 fn money(currency: Currency, minor_units: u64) -> Money {
-    Money {
-        currency,
-        minor_units,
-    }
+    Money::new(currency, minor_units)
 }
 
 fn rejected(reason: BillingRejection) -> WalletError<StorageFault> {
@@ -461,23 +476,15 @@ pub(crate) fn test_basis() -> PricingBasis {
     use billing::model::{SellingPriceVersionId, TokenPrices};
     use kernel::model::{ChannelId, CustomerType, ModelId};
     let price = |minor_units| money(Currency::Usd, minor_units);
-    PricingBasis {
-        channel: ChannelId(String::from("ch-a")),
-        model: ModelId(String::from("gpt-4o-mini")),
-        price: SellingPriceVersionId(String::from("sp-1")),
-        cost: TokenPrices {
-            input: price(100),
-            cached_input: price(20),
-            output: price(400),
-        },
-        selling: TokenPrices {
-            input: price(105),
-            cached_input: price(21),
-            output: price(420),
-        },
-        customer: CustomerType::Cheapest,
-        at: UnixMillis(1),
-    }
+    PricingBasis::new(
+        ChannelId::new(String::from("ch-a")),
+        ModelId::new(String::from("gpt-4o-mini")),
+        SellingPriceVersionId::new(String::from("sp-1")),
+        TokenPrices::new(price(100), price(20), price(400)),
+        TokenPrices::new(price(105), price(21), price(420)),
+        CustomerType::Cheapest,
+        UnixMillis::new(1),
+    )
 }
 
 #[cfg(test)]
@@ -502,38 +509,26 @@ mod tests {
 
     fn ids() -> (AccountId, RequestId, KeyId) {
         (
-            AccountId(String::from("acct")),
-            RequestId(String::from("req")),
-            KeyId(String::from("key")),
+            AccountId::new(String::from("acct")),
+            RequestId::new(String::from("req")),
+            KeyId::new(String::from("key")),
         )
     }
 
     fn money(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
+        Money::new(Currency::Usd, minor_units)
     }
 
     fn cny(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Cny,
-            minor_units,
-        }
+        Money::new(Currency::Cny, minor_units)
     }
 
     fn signed_usd(minor_units: i64) -> SignedMoney {
-        SignedMoney {
-            currency: Currency::Usd,
-            minor_units,
-        }
+        SignedMoney::new(Currency::Usd, minor_units)
     }
 
     fn signed_cny(minor_units: i64) -> SignedMoney {
-        SignedMoney {
-            currency: Currency::Cny,
-            minor_units,
-        }
+        SignedMoney::new(Currency::Cny, minor_units)
     }
 
     fn snapshot(available: i64, held: u64) -> WalletSnapshot {
@@ -564,7 +559,7 @@ mod tests {
             key: ids.2,
             cap,
             amount: money(amount),
-            at: UnixMillis(10),
+            at: UnixMillis::new(10),
             balance,
             existing,
             spent,
@@ -662,10 +657,7 @@ mod tests {
             spent(u64::MAX, u64::MAX),
         ));
         assert!(uncapped.is_ok());
-        let cap = KeyCap {
-            since: UnixMillis(0),
-            limit: money(10),
-        };
+        let cap = KeyCap::new(UnixMillis::new(0), money(10));
         let over = post_hold(&hold(
             (&account, &request, &key),
             4,
@@ -678,10 +670,7 @@ mod tests {
             over,
             Err(WalletError::Rejected(BillingRejection::LimitExceeded))
         ));
-        let foreign = KeyCap {
-            since: UnixMillis(0),
-            limit: cny(100),
-        };
+        let foreign = KeyCap::new(UnixMillis::new(0), cny(100));
         let mismatch = post_hold(&hold(
             (&account, &request, &key),
             1,
@@ -739,10 +728,7 @@ mod tests {
             overflow,
             Err(WalletError::Rejected(BillingRejection::Overflow))
         ));
-        let cap = KeyCap {
-            since: UnixMillis(0),
-            limit: money(u64::MAX),
-        };
+        let cap = KeyCap::new(UnixMillis::new(0), money(u64::MAX));
         let sum = post_hold(&hold(
             (&account, &request, &key),
             1,
@@ -768,7 +754,7 @@ mod tests {
             account: &account,
             request: &request,
             amount: money(25),
-            at: UnixMillis(11),
+            at: UnixMillis::new(11),
             balance: snapshot(60, 40),
             existing: Some(ExistingHold::Open(open.clone())),
         });
@@ -798,7 +784,7 @@ mod tests {
                 account: &account,
                 request: &request,
                 amount: money(25),
-                at: UnixMillis(11),
+                at: UnixMillis::new(11),
                 balance: snapshot(60, 40),
                 existing: Some(ExistingHold::Open(open.clone())),
             },
@@ -814,7 +800,7 @@ mod tests {
                 account: &account,
                 request: &request,
                 amount: money(40 + 60 + DEFAULT_USD_OVERDRAFT_LIMIT + 1),
-                at: UnixMillis(11),
+                at: UnixMillis::new(11),
                 balance: snapshot(60, 40),
                 existing: Some(ExistingHold::Open(open.clone())),
             },
@@ -829,7 +815,7 @@ mod tests {
         let released = post_release(&ReleaseRequest {
             account: &account,
             request: &request,
-            at: UnixMillis(12),
+            at: UnixMillis::new(12),
             balance: snapshot(60, 40),
             existing: Some(ExistingHold::Open(open)),
         });
@@ -850,7 +836,7 @@ mod tests {
             account: &account,
             request: &request,
             amount: money(40),
-            at: UnixMillis(11),
+            at: UnixMillis::new(11),
             balance: snapshot(60, 40),
             existing: Some(ExistingHold::Open(OpenHold {
                 key: key.clone(),
@@ -867,10 +853,7 @@ mod tests {
             ),
             (LedgerAccount::Held(_), LedgerAccount::Revenue, 40)
         ));
-        let cap = KeyCap {
-            since: UnixMillis(0),
-            limit: money(10),
-        };
+        let cap = KeyCap::new(UnixMillis::new(0), money(10));
         let at_cap = must(post_hold(&hold(
             (&account, &request, &key),
             3,
@@ -903,7 +886,7 @@ mod tests {
                 account: &account,
                 request: &request,
                 amount: money(25),
-                at: UnixMillis(11),
+                at: UnixMillis::new(11),
                 balance,
                 existing: Some(ExistingHold::Open(open.clone())),
             });
@@ -922,7 +905,7 @@ mod tests {
             account: &account,
             request: &request,
             amount: money(40 + 60 + DEFAULT_USD_OVERDRAFT_LIMIT + 1),
-            at: UnixMillis(1),
+            at: UnixMillis::new(1),
             balance,
             existing: Some(ExistingHold::Open(OpenHold {
                 key: key.clone(),
@@ -939,7 +922,7 @@ mod tests {
             account: &account,
             request: &request,
             amount: cny(10),
-            at: UnixMillis(1),
+            at: UnixMillis::new(1),
             balance,
             existing: Some(ExistingHold::Open(OpenHold {
                 key: key.clone(),
@@ -965,14 +948,14 @@ mod tests {
                 account: &account,
                 request: &request,
                 amount: money(1),
-                at: UnixMillis(1),
+                at: UnixMillis::new(1),
                 balance,
                 existing: existing.clone(),
             });
             let released = post_release(&ReleaseRequest {
                 account: &account,
                 request: &request,
-                at: UnixMillis(1),
+                at: UnixMillis::new(1),
                 balance,
                 existing,
             });
@@ -982,7 +965,7 @@ mod tests {
         let short = post_release(&ReleaseRequest {
             account: &account,
             request: &request,
-            at: UnixMillis(1),
+            at: UnixMillis::new(1),
             balance: snapshot(60, 39),
             existing: Some(ExistingHold::Open(OpenHold {
                 key,
@@ -1018,7 +1001,7 @@ mod tests {
             account: &account,
             request: &request,
             amount: money(amount),
-            at: UnixMillis(11),
+            at: UnixMillis::new(11),
             balance: snapshot(60, held),
             existing: Some(ExistingHold::Open(OpenHold {
                 key: key.clone(),
@@ -1072,7 +1055,7 @@ mod tests {
             account: &account,
             request: &request,
             amount: money(amount),
-            at: UnixMillis(11),
+            at: UnixMillis::new(11),
             balance: snapshot(60, held),
             existing: Some(ExistingHold::Open(OpenHold {
                 key: key.clone(),
@@ -1080,7 +1063,7 @@ mod tests {
             })),
         };
         let mut edge = test_basis();
-        edge.at = UnixMillis(MAX_I64);
+        edge.at = UnixMillis::new(MAX_I64);
         edge.cost.input.minor_units = MAX_I64;
         edge.cost.cached_input.minor_units = MAX_I64;
         edge.cost.output.minor_units = MAX_I64;
@@ -1090,7 +1073,7 @@ mod tests {
         assert_eq!(validate_pricing_basis(&edge), Ok(()));
         assert!(post_settle_priced(&settle(25, 40), &edge).is_ok());
         let mutators: [fn(&mut PricingBasis); 7] = [
-            |basis| basis.at = UnixMillis(PAST_I64),
+            |basis| basis.at = UnixMillis::new(PAST_I64),
             |basis| basis.cost.input.minor_units = PAST_I64,
             |basis| basis.cost.cached_input.minor_units = PAST_I64,
             |basis| basis.cost.output.minor_units = PAST_I64,
@@ -1115,7 +1098,7 @@ mod tests {
             );
         }
         let mut both = test_basis();
-        both.at = UnixMillis(PAST_I64);
+        both.at = UnixMillis::new(PAST_I64);
         both.cost.input.currency = Currency::Cny;
         assert_eq!(
             validate_pricing_basis(&both),
@@ -1135,7 +1118,7 @@ mod tests {
                 account: &account,
                 request: &request,
                 amount: money(110),
-                at: UnixMillis(11),
+                at: UnixMillis::new(11),
                 balance: snapshot(60, 40),
                 existing: Some(ExistingHold::Open(open.clone())),
             },
@@ -1196,7 +1179,7 @@ mod tests {
             account: &account,
             request: &request,
             amount: money(40 + DEFAULT_USD_OVERDRAFT_LIMIT),
-            at: UnixMillis(12),
+            at: UnixMillis::new(12),
             balance: snapshot(0, 40),
             existing: Some(ExistingHold::Open(open.clone())),
         }));
@@ -1207,7 +1190,7 @@ mod tests {
             account: &account,
             request: &request,
             amount: money(40 + DEFAULT_USD_OVERDRAFT_LIMIT + 1),
-            at: UnixMillis(12),
+            at: UnixMillis::new(12),
             balance: snapshot(0, 40),
             existing: Some(ExistingHold::Open(open)),
         });
@@ -1222,7 +1205,7 @@ mod tests {
             account: &account,
             request: &request,
             amount: cny(11),
-            at: UnixMillis(12),
+            at: UnixMillis::new(12),
             balance: WalletSnapshot {
                 available: signed_cny(0),
                 held: cny(10),

@@ -24,16 +24,20 @@ pub(super) fn take_validation_count() -> usize {
     VALIDATIONS.with(|count| count.replace(0))
 }
 #[derive(Clone, Copy)]
-pub(super) struct ValidatedBasis<'a>(&'a PricingBasis);
+pub(super) struct ValidatedBasis<'a> {
+    basis: &'a PricingBasis,
+    customer: &'static str,
+}
 impl<'a> ValidatedBasis<'a> {
     pub(super) fn validate(basis: &'a PricingBasis) -> Result<Self, WalletError<PostgresError>> {
         #[cfg(test)]
         VALIDATIONS.with(|count| count.set(count.get() + 1));
         validate_pricing_basis(basis).map_err(WalletError::Rejected)?;
-        Ok(Self(basis))
+        let customer = customer_code(basis.customer).map_err(WalletError::Storage)?;
+        Ok(Self { basis, customer })
     }
     pub(super) const fn as_basis(self) -> &'a PricingBasis {
-        self.0
+        self.basis
     }
 }
 
@@ -41,7 +45,7 @@ pub(super) async fn insert_basis(
     tx: &mut Tx<'_>,
     validated: ValidatedBasis<'_>,
 ) -> Result<i64, WalletError<PostgresError>> {
-    let basis = validated.0;
+    let basis = validated.basis;
     let at =
         i64::try_from(basis.at.0).map_err(|_| WalletError::Rejected(BillingRejection::Overflow))?;
     let mut query = sqlx::query_scalar::<_, i64>(
@@ -50,12 +54,14 @@ pub(super) async fn insert_basis(
     .bind(basis.channel.0.as_str())
     .bind(basis.model.0.as_str())
     .bind(basis.price.0.as_str())
-    .bind(customer_code(basis.customer))
+    .bind(validated.customer)
     .bind(at);
     for price in prices(basis) {
         let minor = i64::try_from(price.minor_units)
             .map_err(|_| WalletError::Rejected(BillingRejection::Overflow))?;
-        query = query.bind(currency_code(price.currency)).bind(minor);
+        query = query
+            .bind(currency_code(price.currency).map_err(WalletError::Storage)?)
+            .bind(minor);
     }
     query
         .fetch_one(&mut **tx)
@@ -74,11 +80,12 @@ const fn prices(basis: &PricingBasis) -> [Money; 6] {
     ]
 }
 
-const fn customer_code(customer: CustomerType) -> &'static str {
+fn customer_code(customer: CustomerType) -> Result<&'static str, PostgresError> {
     match customer {
-        CustomerType::Cheapest => "cheapest",
-        CustomerType::Stable => "stable",
-        CustomerType::Quality => "quality",
+        CustomerType::Cheapest => Ok("cheapest"),
+        CustomerType::Stable => Ok("stable"),
+        CustomerType::Quality => Ok("quality"),
+        _ => Err(PostgresError::UnsupportedCustomer(customer)),
     }
 }
 
@@ -102,22 +109,11 @@ pub(super) fn basis_from_row(
         let minor_units: i64 = row.try_get(*name).map_err(database)?;
         let minor_units =
             u64::try_from(minor_units).map_err(|_| PostgresError::AmountOutOfRange)?;
-        Ok::<_, PostgresError>(Money {
-            currency,
-            minor_units,
-        })
+        Ok::<_, PostgresError>(Money::new(currency, minor_units))
     });
     let mut next = || read.next().unwrap_or(Err(PostgresError::UnknownEntry));
-    let cost = TokenPrices {
-        input: next()?,
-        cached_input: next()?,
-        output: next()?,
-    };
-    let selling = TokenPrices {
-        input: next()?,
-        cached_input: next()?,
-        output: next()?,
-    };
+    let cost = TokenPrices::new(next()?, next()?, next()?);
+    let selling = TokenPrices::new(next()?, next()?, next()?);
     let customer = match text("basis_customer")?.as_str() {
         "cheapest" => CustomerType::Cheapest,
         "stable" => CustomerType::Stable,
@@ -125,13 +121,13 @@ pub(super) fn basis_from_row(
         _ => return Err(PostgresError::UnknownEntry),
     };
     let at: i64 = row.try_get("basis_at").map_err(database)?;
-    Ok(Some(PricingBasis {
-        channel: ChannelId(text("basis_channel")?),
-        model: ModelId(text("basis_model")?),
-        price: SellingPriceVersionId(text("basis_price_version")?),
+    Ok(Some(PricingBasis::new(
+        ChannelId::new(text("basis_channel")?),
+        ModelId::new(text("basis_model")?),
+        SellingPriceVersionId::new(text("basis_price_version")?),
         cost,
         selling,
         customer,
-        at: UnixMillis(u64::try_from(at).map_err(|_| PostgresError::ClockOutOfRange)?),
-    }))
+        UnixMillis::new(u64::try_from(at).map_err(|_| PostgresError::ClockOutOfRange)?),
+    )))
 }
