@@ -32,10 +32,6 @@ pub struct AccountFunds {
 /// 账本与钱包表不变量校验发现的违规项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvariantViolation {
-    /// 分录的科目、方向、引用类型或客户类型无法识别。
-    UnsupportedEntry(Box<Entry>),
-    /// 未列入当前账本核对范围的币种。
-    UnsupportedCurrency(Currency),
     /// 某币种下分录借贷总额不相等。
     Unbalanced {
         /// 违规币种。
@@ -81,6 +77,10 @@ pub enum InvariantViolation {
         /// 币种。
         currency: Currency,
     },
+    /// 分录的科目、方向、引用类型或客户类型无法识别。
+    UnsupportedEntry(Box<Entry>),
+    /// 未列入当前账本核对范围的币种。
+    UnsupportedCurrency(Currency),
 }
 
 /// 充值总额：该币种下 `LedgerAccount::Funding` 借方分录的合计。
