@@ -43,8 +43,21 @@ SET recheck=$3::jsonb,state='resolved',closed_at=clock_timestamp()
 WHERE source=current_schema() AND lo=$1 AND state='claimed' AND owner=session_user AND ticket=$2";
 
 const SAVE: &str = r"
+WITH boundary AS (
+    SELECT p.snapshot->'closing_totals' AS expected,
+           s.start_ms=$1 OR coalesce((p.snapshot->'closing_totals')=($3::jsonb->'opening_totals'),false)
+               AS continuous
+    FROM burncloud_reconciliation.schedule s
+    LEFT JOIN burncloud_reconciliation.runs p
+      ON p.source=s.source AND p.lo=s.next_ms-s.duration_ms AND p.hi=s.next_ms
+    WHERE s.source=current_schema() AND s.next_ms=$1
+)
 INSERT INTO burncloud_reconciliation.runs(source,lo,hi,snapshot,state)
-VALUES(current_schema(),$1,$2,$3::jsonb,CASE WHEN $4 THEN 'balanced' ELSE 'open' END)";
+SELECT current_schema(),$1,$2,$3::jsonb || jsonb_build_object(
+       'previous_closing_totals',expected,'continuous',continuous,
+       'ledger_balanced',$4::boolean,'balanced',$4 AND continuous),
+       CASE WHEN $4 AND continuous THEN 'balanced' ELSE 'open' END
+FROM boundary RETURNING state='balanced'";
 
 const ISSUES: &str = r"
 SELECT coalesce(jsonb_agg(item ORDER BY item.lo),'[]'::jsonb)::text FROM (
@@ -104,6 +117,7 @@ async fn snapshot(db: &mut PgConnection, lo: i64, hi: i64) -> Result<(String, bo
         .bind(lo)
         .bind(hi)
         .bind(i64::try_from(billing::model::DEFAULT_USD_OVERDRAFT_LIMIT).map_err(|_| ())?)
+        .bind(true)
         .fetch_one(db)
         .await
         .map_err(|_| ())
@@ -146,13 +160,13 @@ async fn execute(action: &Action, db: &mut PgConnection) -> Result<(String, bool
             if hi > now {
                 return Ok((String::new(), true));
             }
-            let (text, ok) = snapshot(db, lo, hi).await?;
-            sqlx::query(SAVE)
+            let (text, ledger_ok) = snapshot(db, lo, hi).await?;
+            let ok: bool = sqlx::query_scalar(SAVE)
                 .bind(lo)
                 .bind(hi)
                 .bind(text)
-                .bind(ok)
-                .execute(&mut *db)
+                .bind(ledger_ok)
+                .fetch_one(&mut *db)
                 .await
                 .map_err(|_| ())?;
             changed(sqlx::query("UPDATE burncloud_reconciliation.schedule SET next_ms=$1 WHERE source=current_schema() AND next_ms=$2")
@@ -279,8 +293,77 @@ pub(super) fn run(args: &[String]) -> Result<bool, ()> {
 }
 
 #[cfg(test)]
+#[path = "../../testdb.rs"]
+mod testdb;
+
+#[cfg(test)]
 mod tests {
-    use super::{parse, Action};
+    use super::{execute, parse, Action};
+
+    async fn scan(db: &mut sqlx::PgConnection, action: Action) -> bool {
+        execute(&action, db).await.expect("audit action").1
+    }
+
+    #[test]
+    fn late_credit_opens_issue() -> Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let pool = super::testdb::schema_pool(&super::testdb::database_url()).await;
+            billing_postgres::PostgresWallet::<()>::migrate(&pool).await?;
+            sqlx::query("INSERT INTO balances VALUES ('a','usd',0,0,0)")
+                .execute(&pool)
+                .await?;
+            // Keep the scheduler's control writes local to this test transaction.
+            let mut db = pool.begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .execute(&mut *db)
+                .await?;
+            assert!(scan(&mut db, Action::Init(0, 1000)).await);
+            let mut writer = pool.begin().await?;
+            sqlx::raw_sql(
+                "UPDATE balances SET available=7,deposited=7 WHERE account='a';
+                 INSERT INTO credits VALUES ('a','c','usd',7,999);
+                 INSERT INTO entries
+                    (reference,reference_kind,account_kind,account_id,direction,currency,amount,at)
+                 VALUES ('c','credit','funding',NULL,'debit','usd',7,999),
+                        ('c','credit','available','a','credit','usd',7,999);",
+            )
+            .execute(&mut *writer)
+            .await?;
+            assert!(scan(&mut db, Action::Tick).await);
+            let first = execute(&Action::Show(0), &mut db).await.expect("first");
+            writer.commit().await?;
+            assert!(!scan(&mut db, Action::Tick).await);
+            let issue: String = sqlx::query_scalar(
+                "SELECT snapshot::text FROM burncloud_reconciliation.runs
+                 WHERE source=current_schema() AND lo=1000 AND state='open'
+                   AND snapshot->>'continuous'='false' AND snapshot->>'balanced'='false'
+                   AND snapshot->>'ledger_balanced'='true'
+                   AND snapshot->'previous_closing_totals'='[]'::jsonb
+                   AND snapshot#>>'{opening_totals,0,amount}'='7'
+                   AND snapshot#>>'{period,0,credit}'='0'",
+            )
+            .fetch_one(&mut *db)
+            .await?;
+            assert!(scan(&mut db, Action::Claim(1000, "case-7".into())).await);
+            assert!(scan(&mut db, Action::Resolve(1000, "case-7".into())).await);
+            let preserved: bool = sqlx::query_scalar(
+                "SELECT snapshot=$1::jsonb AND recheck IS NOT NULL AND state='resolved'
+                 FROM burncloud_reconciliation.runs WHERE source=current_schema() AND lo=1000",
+            )
+            .bind(issue)
+            .fetch_one(&mut *db)
+            .await?;
+            assert!(preserved);
+            let original = execute(&Action::Show(0), &mut db).await.expect("first");
+            assert_eq!(first, original);
+            assert!(scan(&mut db, Action::Tick).await);
+            db.rollback().await?;
+            Ok(())
+        })
+    }
 
     #[test]
     fn schedule_limits_and_exact_commands() {

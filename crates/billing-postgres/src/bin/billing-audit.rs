@@ -64,8 +64,13 @@ WITH limits AS (
     SELECT currency,coalesce(sum(amount) FILTER(WHERE direction='debit' AND inside),0)::text AS debit,
            coalesce(sum(amount) FILTER(WHERE direction='credit' AND inside),0)::text AS credit
     FROM events GROUP BY currency
-),
-pending AS (
+), cumulative AS (
+    -- Compare the same event-time prefix across snapshots. Entries are append-only,
+    -- so even offsetting or zero-value late postings increase the count.
+    SELECT edge,currency,direction,count(*) AS entries,sum(amount)::text AS amount
+    FROM events CROSS JOIN LATERAL (VALUES ('opening',prior),('closing',closed)) b(edge,included)
+    WHERE $4 AND included GROUP BY edge,currency,direction
+), pending AS (
     SELECT h.account,h.request,h.currency,h.amount::text AS held,c.resolved_amount::text AS actual,
         CASE WHEN c.resolved_amount IS NULL THEN 'unresolved'
              WHEN h.currency='usd' AND b.available::numeric+h.amount-c.resolved_amount < -($3::bigint)::numeric
@@ -80,12 +85,18 @@ pending AS (
         OR source_difference<>'0')
         AND NOT EXISTS(SELECT 1 FROM mismatches) AS ok
 )
-SELECT jsonb_build_object('from_ms',lo,'until_ms',hi,'balanced',ok,
+SELECT (jsonb_build_object('from_ms',lo,'until_ms',hi,'balanced',ok,
         'pending',coalesce((SELECT jsonb_agg(p ORDER BY account,request) FROM pending p),'[]'::jsonb),
         'wallets',(SELECT jsonb_agg(w ORDER BY account,currency) FROM wallets w),
         'period',coalesce((SELECT jsonb_agg(s ORDER BY currency) FROM summary s),'[]'::jsonb),
         'unbalanced_groups',coalesce((SELECT jsonb_agg(m ORDER BY currency,reference_kind,reference,at,amount)
-                                    FROM mismatches m),'[]'::jsonb))::text,ok
+                                    FROM mismatches m),'[]'::jsonb))
+        || CASE WHEN $4 THEN jsonb_build_object(
+            'opening_totals',coalesce((SELECT jsonb_agg(to_jsonb(t)-'edge' ORDER BY currency,direction)
+                                      FROM cumulative t WHERE edge='opening'),'[]'::jsonb),
+            'closing_totals',coalesce((SELECT jsonb_agg(to_jsonb(t)-'edge' ORDER BY currency,direction)
+                                      FROM cumulative t WHERE edge='closing'),'[]'::jsonb))
+           ELSE '{}'::jsonb END)::text,ok
 FROM limits CROSS JOIN outcome
 WHERE hi<=now_ms AND EXISTS(SELECT 1 FROM wallets)
 ";
@@ -105,6 +116,7 @@ async fn report(from: i64, until: i64) -> Result<(String, bool), ()> {
         .bind(from)
         .bind(until)
         .bind(i64::try_from(billing::model::DEFAULT_USD_OVERDRAFT_LIMIT).map_err(|_| ())?)
+        .bind(false)
         .fetch_one(&mut *tx)
         .await
         .map_err(|_| ())?;

@@ -82,3 +82,7 @@ cargo test --locked --workspace --all-targets --all-features
 在本仓库执行 `cargo build --offline --locked --bin billing-audit`。以获准读取全账的本地运营账户设置 `DATABASE_URL`，执行 `billing-audit FROM_MS UNTIL_MS`。起止参数是 UTC 毫秒的半开区间，终点不能晚于数据库当前时刻。可由外部调度器定期运行。命令使用同一只读、可重复读快照，读取所有账户，输出含账户和请求号，应作为财务资料保管。
 
 输出按币种列期间借贷。wallets 包含每账户期初、发生、期末，当前余额、冻结、充值相关差额。pending 列当前未结的已知金额、欠款越限或用量待查。余额守恒与未决处理独立判断，`balanced=true` 仍须处理 pending。历史核对基于不可变分录，实存余额差额对照整个快照，不能由期末过滤掉后续分录。资金、收入侧没有账户号，按币种、单据类别、引用、毫秒和金额比较总额与条数，另核客户余额。无法区分在这些字段上完全相同的跨账户匿名对手分录。退出 0 表示守恒，2 表示有差额，1 表示读失败、无账户或参数错误。不要把退出 1 处理为零差异。命令不会自动调账。体量较大的账簿需评估全表扫描成本。
+
+定时核账以首个窗口为基线。每次到期的 `tick` 或 `watch` 都按币种和借贷方向比较前期 `closing_totals` 与本期 `opening_totals`。两者都统计时间严格早于本期起点的分录条数和金额。迟到分录会使两者不等。旧快照缺少累计值也要复核。发生这两种情况时，本期 `continuous=false`、`balanced=false`，写入 `open` 后游标随同一事务推进，`tick` 退出 2。单次快照的账本守恒结果见 `ledger_balanced`。
+
+用 `issues` 和 `show FROM_MS` 查看差异。按工单认领后，核对 `previous_closing_totals` 和 `opening_totals`，用只读命令重查受影响的历史期间并将更正报告附在工单中，再执行 `resolve FROM_MS TICKET`。复核仅写入 `recheck` 和处理状态，原始快照不变。迟到金额不计入发现当期的发生额。检测依赖分录只追加，而且必须有后续到期扫描。
