@@ -30,6 +30,31 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings -W
 cargo test --locked --workspace --all-targets --all-features
 ```
 
+### T06 微额账本验收
+
+常规测试 `t06_micro_sample` 用现有测试库中的独立 schema 跑 3 笔。完整测试在本机 PostgreSQL 17 临时集群里新建 `burncloud_t06_micro` 库。它会核对监听地址和数据目录，已有同名库时直接失败。下面的命令需要 Bash、PostgreSQL 17 工具和已缓存的 Rust 依赖。退出时停止临时集群，保留数据目录供复核。
+
+```bash
+(
+  set -eu
+  export T06_PG_DIR="$(mktemp -d /tmp/t06-XXXXXXXX)"
+  export PGUSER="$(id -un)"
+  export PGPASSWORD="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+  echo "$T06_PG_DIR"
+  initdb -D "$T06_PG_DIR/db" --no-locale -E UTF8 -A scram-sha-256 --pwfile=<(printf '%s\n' "$PGPASSWORD")
+  pg_ctl -D "$T06_PG_DIR/db" -l "$T06_PG_DIR/pg.log" \
+    -o "-h 127.0.0.1 -p 56498 -c unix_socket_directories=''" -w start
+  trap 'pg_ctl -D "$T06_PG_DIR/db" -m fast -w stop' EXIT
+  cargo test --offline --locked -p billing-postgres --lib t06_micro_ten_thousand -- --ignored --nocapture
+  DATABASE_URL='postgres://127.0.0.1:56498/burncloud_t06_micro?hostaddr=127.0.0.1' \
+    cargo run --offline --locked --bin billing-audit -- 0 11
+)
+```
+
+每笔给定 1,000 个输入和 500 个输出 Token，无缓存。输入和输出每百万 Token 分别为 0.10 和 0.20 USD。测试用 `ModelPrice` 逐次计价，依次调用 `PostgresWallet` 冻结、读取余额、结算，末笔重试冻结和结算各一次。每笔应为 200,000 纳美元。10,000 笔后，合成余额应从 3.00 降至 1.00 USD，冻结归零，收入 2,000,000,000 纳美元。核对每个请求的借贷方向和计价依据，含期初入账共 40,002 条分录，借贷差额为零。该测试验证计价与结算。服务端分词和用量来源须另行验证。
+
+合成入账和请求时间均为 10 毫秒。最后一条命令在区间 `[0,11)` 上执行独立只读核账。借贷应各计 7,000,000,000 纳美元，分别包含 3.00 USD 入账、2.00 USD 冻结和 2.00 USD 结算。预期 `balanced=true` 且没有待处理请求。
+
 ## 迁移 0009（`statement_indexes`）在线建索引评估、停机窗口与回滚
 
 迁移 `crates/billing-postgres/migrations/0009_statement_indexes.sql` 在 `entries` 表上以普通 `CREATE INDEX` 创建了三个部分索引：`entries_held_debit_by_account`、`entries_request_by_account` 与 `entries_credit_by_account`。PostgreSQL 执行普通 `CREATE INDEX` 时会对 `entries` 持 `SHARE` 锁：期间允许只读查询（`SELECT`），但会阻塞并发写入（`INSERT`、`UPDATE`、`DELETE`，即 `hold`、`settle`、`release`、`credit`）。
