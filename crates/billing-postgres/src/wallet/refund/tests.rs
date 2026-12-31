@@ -252,3 +252,6 @@ fn invalid_origin_conflicting_terms_and_storage_faults_fail_closed() {
         assert!(w.reserve_refund(&order("next", 1)).await.is_err());
     });
 }
+
+mod evidence;
+mod fx;
