@@ -88,3 +88,28 @@ cargo test --locked --workspace --all-targets --all-features
 定时核账以首个窗口为基线。每次到期的 `tick` 或 `watch` 都按币种和借贷方向比较前期 `closing_totals` 与本期 `opening_totals`。两者都统计时间严格早于本期起点的分录条数和金额。迟到分录会使两者不等。旧快照缺少累计值也要复核。发生这两种情况时，本期 `continuous=false`、`balanced=false`，写入 `open` 后游标随同一事务推进，`tick` 退出 2。单次快照的账本守恒结果见 `ledger_balanced`。
 
 用 `issues` 和 `show FROM_MS` 查看差异。按工单认领后，核对 `previous_closing_totals` 和 `opening_totals`，用只读命令重查受影响的历史期间并将更正报告附在工单中，再执行 `resolve FROM_MS TICKET`。复核仅写入 `recheck` 和处理状态，原始快照不变。迟到金额不计入发现当期的发生额。检测依赖分录只追加，而且必须有后续到期扫描。
+
+## B08 原充值退款子账（默认关闭，仅隔离库）
+
+现有 `PostgresWallet::migrate` 仍止于 0012。退款扩展不会随服务启动安装。它只处理已核实的内部指令和终态回执，不接收公网请求，不向渠道发起支付或退款。调用方须独立核对商户、测试或正式环境、原交易、金额、渠道签名与审批权限。不得直接把外部字段作为可信指令。
+
+仅在 PostgreSQL 17 隔离库中，先执行原迁移，确保同一 schema 有 Console 的 `console_stripe_payments`、`console_stripe_events`，再显式调用 `PostgresWallet::install_refunds`。安装事务隔离于 SQLx 版本表。重复安装只接受扩展版本 1。测试以 `cargo test --locked --offline --workspace refund` 运行，`DATABASE_URL` 仅指向独立测试库。
+
+- `refund_limit` 要求原充值已入账、支付事件存在、同账户和金额、原充值单号唯一、借贷分录相符。额度取原单扣除已退及在途后剩余金额与当前可用余额的较小者，最低为零。当前支付仅支持 USD，金额按整数纳美元存储，下取整至美分。CNY 示例仅在纯金额测试中核验，无币种转换。
+- `reserve_refund` 锁定同一钱包余额行后复核额度和冻结合计。按全局退款单号、原支付、账户、金额、责任人和期限幂等。首次借可用、贷冻结，已有在途占用不再可花。期限为 Unix 毫秒。超时保留冻结并阻断验收。
+- `finish_refund` 对照完整原指令。明确成功时借冻结、贷资金来源，明确失败时借冻结、贷可用，累计充值总额保持不变。渠道退款号、事件号均唯一。同终态重复通知不重复动账。状态未知、回执冲突或丢失时只查原单，不能推定失败或另开新单。
+
+下列查询在同一只读快照内执行。版本必须为 1。按账户和币种核对分录、余额及未结项。`billing_refund_issues` 必须为空。新版 `billing-audit` 自动选择联合账本，报告当前在途和期间已退，源单异常、分录差异或逾期未决均阻断通过。
+
+```sql
+SELECT version FROM billing_refund_schema;
+SELECT refund_id, account, currency, amount, owner, due_at, status, provider_ref, overdue
+FROM billing_refund_status WHERE account=$1 AND credit_id=$2;
+SELECT * FROM billing_refund_issues;
+SELECT account_id, currency, account_kind,
+       sum(CASE direction WHEN 'credit' THEN amount::numeric ELSE -amount::numeric END) AS net
+FROM billing_wallet_journal WHERE account_id IS NOT NULL
+GROUP BY account_id, currency, account_kind;
+```
+
+上线前还须升级 Router 的租约内写入入口、`relay-reconcile`、客户明细与渠道验签。旧读端只看 `entries` 和 `holds`，无法正确核对退款。新读端要联合 `billing_refund_expected` 校验退款双分录，把在途退款加入原有请求冻结合计。首次写入后禁止回退到仅识别旧账本的读端。发生异常时停止新申请，保留子账、原始回执和冻结，逐单复核后向前修复。

@@ -16,5 +16,5 @@ pub use scanner::{
 };
 pub use wallet::{
     AccountBalances, HoldSettlementContext, LedgerCursor, LedgerLine, LedgerPage, PageSize,
-    PostgresWallet, ReleaseIfUnreadable,
+    PostgresWallet, RefundError, RefundNotice, RefundOrder, RefundStatus, ReleaseIfUnreadable,
 };

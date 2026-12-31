@@ -20,7 +20,9 @@ use crate::PostgresError;
 mod accounts;
 mod basis;
 mod context;
+mod refund;
 mod statement;
+pub use refund::{RefundError, RefundNotice, RefundOrder, RefundStatus};
 
 pub(crate) use context::HoldScanGuard;
 pub use context::{HoldSettlementContext, ReleaseIfUnreadable};
