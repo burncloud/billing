@@ -32,7 +32,7 @@ async fn fixture() -> PgPool {
             .await
             .unwrap()
     );
-    sqlx::raw_sql(include_str!("reversal.sql"))
+    sqlx::raw_sql(include_str!("reversal/migrations/reversal.sql"))
         .execute(&pool)
         .await
         .unwrap();
