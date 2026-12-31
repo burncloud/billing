@@ -164,3 +164,28 @@ GROUP BY r.ticket;
 ```
 
 现有 `billing-audit`、Router 核账、客户账单和密钥限额统计没有读取试验子账。禁止把此脚本应用到业务库或与 B08 退款试验共用同一 schema。上线前需补齐生产授权、责任核实、所有读端核账以及异常处理，再重新验收。
+
+## B08、B10 退款与汇率独立验收
+
+只对新建的本机 PostgreSQL 17 测试库设置 `DATABASE_URL`，执行
+`cargo test --locked --offline -p billing-postgres --lib wallet::refund::tests`。
+每个用例使用独立 schema，测试脚本位于 `src/wallet/refund/tests/migrations`，不会参与服务迁移。退款子账仍须显式安装。所有单号、签名、汇率和资金都是合成数据。
+
+- B08 使用真实 USD 钱包及退款子账。模拟写入端按连接标识和到期时间在提交时核对租约，覆盖无租约、过期、事务内失效。结算失败时分录、余额、回执和事件一并回滚。
+- 合成通知按时间戳和原始字节验签，固定向量另用 Python 标准库 HMAC-SHA256 计算。校验商户、模式、客户、充值、退款单、币种和金额。相同通知并发提交 12 次只记一次。客户按账户、支付号、退款号联合查单，仅返回明细白名单字段。
+- CNY 演练按分记账。充值 100，已退 60，在途 30，拒绝再退 20 或 10.01。两笔 10 争用剩余额度时只准一笔。另测可用余额低于原充值剩余额度。每笔操作检查借贷守恒。
+- B10 用报价来源、观察时刻和失效时刻拒绝依赖过期或未生效汇率的新采购。退款 CNY 54，原汇率 7.20 与退款日 7.50 分别折算为 USD 7.50 和 7.20。净额 USD 7.18，汇差 −0.30，未核销 0.02。原币分录保持不变。
+- 回滚只关闭 CNY 新单。老单冻结 72 后仍可停费实扣 18、释放 54、退款 54、按原币查账。真实 USD 钱包中的 78 可用、7 请求冻结、12 在途退款和 3 历史实扣，在升级前、升级后、回滚后和老单履约后逐项比对。
+
+在回滚用例的 schema 内，以只读快照回查。四个阶段应只有一份不同的 USD 快照，最后一项应为空。
+
+```sql
+SELECT * FROM fx_gate ORDER BY at;
+SELECT * FROM fx_quotes ORDER BY observed;
+SELECT * FROM fx_balances;
+SELECT * FROM fx_reconciliation;
+SELECT array_agg(phase ORDER BY phase), count(DISTINCT snapshot) FROM usd_evidence;
+SELECT payment, ref, action FROM fx_legs GROUP BY payment, ref, action HAVING sum(delta)<>0;
+```
+
+租约、通知、客户查询和 CNY 子账均为测试夹具。未开放 CNY 充值、采购或退款接口。真实 Router 写入与核账、登录态客户查询、真实渠道通知及资金验证仍需另行验收。
