@@ -138,3 +138,29 @@ GROUP BY account_id, currency, account_kind;
 ```
 
 上线前还须升级 Router 的租约内写入入口、`relay-reconcile`、客户明细与渠道验签。旧读端只看 `entries` 和 `holds`，无法正确核对退款。新读端要联合 `billing_refund_expected` 校验退款双分录，把在途退款加入原有请求冻结合计。首次写入后禁止回退到仅识别旧账本的读端。发生异常时停止新申请，保留子账、原始回执和冻结，逐单复核后向前修复。
+
+## B07 自营预付钱包冲正试验
+
+仅在独立的 PostgreSQL 17 测试库中设置 `DATABASE_URL`，执行
+`cargo test --locked --offline -p billing-postgres --lib reversal::`。
+测试以真实钱包接口创建两个合成账户。两户各存入 USD 10，使用相同的请求号和密钥标识，各冻结 5、实扣 3，再各为另一单冻结 1。对第一户冲正 3 后，该户可用余额从 6 变为 9，第二户仍为 6。两户冻结各 1，累计充值各 10。金额在数据库中使用纳美元整数。
+
+`reversal.sql` 仅由测试模块装入空的测试 schema，默认迁移和服务代码没有冲正入口。只认合成账户和 `b07-local` 渠道。试验使用本地模拟的责任证明和审批单，未接支付、生产路由或真实运营审批。
+
+- 用账户、原币、请求号和结算依据关联收入分录，逐行比对冻结、实扣及退回的差额。仅处理已结算、实扣大于零且未超过冻结的 USD 原单。拒绝使用冻结额替代实扣额。
+- 责任证明须绑定结算依据及渠道，明确自营、机主应付为零且有证明编号。第三方机主、责任未知或缺少证明均拒绝。第三方机主分录及联动冲正仍待单独验收。
+- 审批单固定操作人、事由、原单和金额。锁定账户余额后，原单最多冲正一次，允许一次部分冲正。重试原指令返回原回执状态，变更参数或换单重提均不得再次入账。事务内借记收入、贷记原钱包可用余额。原扣款、冻结和累计充值保持不变。
+
+在同一只读快照内查询测试证据。前两项应为空。最后一项按原账户和币种检查冲正额及两侧金额。两侧之差应为零。
+
+```sql
+SELECT * FROM b07_drift;
+SELECT * FROM b07_issues;
+SELECT r.ticket,r.account,r.request,r.currency,r.original_entry,r.basis_id,r.amount,
+       sum(e.amount) FILTER (WHERE e.direction='debit') AS revenue_debit,
+       sum(e.amount) FILTER (WHERE e.direction='credit') AS available_credit
+FROM b07_receipts r JOIN b07_entries e USING(ticket)
+GROUP BY r.ticket;
+```
+
+现有 `billing-audit`、Router 核账、客户账单和密钥限额统计没有读取试验子账。禁止把此脚本应用到业务库或与 B08 退款试验共用同一 schema。上线前需补齐生产授权、责任核实、所有读端核账以及异常处理，再重新验收。

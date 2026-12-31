@@ -5,6 +5,8 @@ mod error;
 #[cfg(test)]
 mod micro;
 mod prices;
+#[cfg(test)]
+mod reversal;
 mod scanner;
 #[cfg(test)]
 mod testdb;
