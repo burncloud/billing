@@ -113,7 +113,7 @@ fn parse(args: &[String]) -> Result<Action, ()> {
 }
 
 async fn snapshot(db: &mut PgConnection, lo: i64, hi: i64) -> Result<(String, bool), ()> {
-    sqlx::query_as(super::AUDIT_SQL)
+    sqlx::query_as(super::audit_sql(db).await?)
         .bind(lo)
         .bind(hi)
         .bind(i64::try_from(billing::model::DEFAULT_USD_OVERDRAFT_LIMIT).map_err(|_| ())?)
@@ -362,6 +362,49 @@ mod tests {
             db.rollback().await?;
             Ok(())
         })
+    }
+
+    #[test]
+    fn refund_overdue_fails_then_late_success_reconciles() {
+        use billing_memory::{
+            fixtures::{account_id, credit_id, millis, usd},
+            ManualClock,
+        };
+        use billing_postgres::{PostgresWallet, RefundNotice, RefundOrder, RefundStatus};
+        use kernel::model::Currency;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pool=super::testdb::schema_pool(&super::testdb::database_url()).await;
+            PostgresWallet::<ManualClock>::migrate(&pool).await.unwrap();
+            sqlx::raw_sql(
+                "CREATE TABLE console_stripe_payments(id text PRIMARY KEY,account text,credit_id text UNIQUE,
+                  session_id text UNIQUE,status text,amount_nanos bigint,amount_cents bigint,credited_at bigint);
+                 CREATE TABLE console_stripe_events(event_id text PRIMARY KEY,payment_id text);
+                 INSERT INTO console_stripe_events VALUES ('evt_original','pay_1');
+                 INSERT INTO console_stripe_payments VALUES
+                    ('pay_1','a','stripe-cs_test_id','cs_test_id','credited',1000000000,100,1);"
+            ).execute(&pool).await.unwrap();
+            PostgresWallet::<ManualClock>::install_refunds(&pool).await.unwrap();
+            let order=RefundOrder{id:"first".into(),account:account_id("a"),credit:credit_id("stripe-cs_test_id"),
+                payment:"pay_1".into(),amount:usd(200_000_000),owner:"ops".into(),due_at:millis(2)};
+            let w=PostgresWallet::new(pool.clone(),ManualClock::new(millis(1)));
+            w.open_account(&order.account,Currency::Usd).await.unwrap();
+            w.credit(&order.account,&order.credit,usd(1_000_000_000)).await.unwrap();
+            w.reserve_refund(&order).await.unwrap();
+            let mut db=pool.acquire().await.unwrap();
+            let (pending,ok)=super::snapshot(&mut db,0,4).await.unwrap();
+            assert!(!ok && pending.contains("overdue"));
+            let retry=PostgresWallet::new(pool.clone(),ManualClock::new(millis(3)));
+            retry.finish_refund(&order,&RefundNotice{event_id:"evt_1".into(),provider_ref:"re_1".into(),
+                status:RefundStatus::Succeeded}).await.unwrap();
+            let (done,ok)=super::snapshot(&mut db,2,4).await.unwrap();
+            assert!(ok && done.contains(r#""completed_refunds": "200000000""#));
+            let (prior,ok)=super::snapshot(&mut db,0,2).await.unwrap();
+            assert!(ok && prior.contains(r#""completed_refunds": "0""#));
+        });
     }
 
     #[test]

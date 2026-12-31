@@ -6,6 +6,8 @@ mod invariant;
 mod posting;
 mod price_book;
 mod pricing;
+mod refund;
+pub use refund::refundable;
 
 pub use billing::errors::{FundingError, FundingRejection};
 pub use billing::model::{Credited, Opened, PendingHold};
