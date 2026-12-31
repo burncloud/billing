@@ -64,8 +64,6 @@ dependencies = [
  "hex",
  "hmac",
  "kernel",
- "serde",
- "serde_json",
  "sha2",
  "sqlx",
  "thiserror",

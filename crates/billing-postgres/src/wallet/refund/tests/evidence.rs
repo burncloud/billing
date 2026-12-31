@@ -4,9 +4,8 @@ use super::{
     RefundStatus, Store,
 };
 use hmac::{Hmac, KeyInit, Mac};
-use serde::Deserialize;
-use serde_json::{json, Value};
 use sha2::Sha256;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const TEST_KEY: &[u8] = b"offline-fixture-only-no-provider-access";
@@ -48,10 +47,11 @@ async fn writer() -> (Store, Store) {
     )
 }
 
-async fn detail(w: &Store, account: &str, payment: &str, id: &str) -> Option<Value> {
-    let row: Option<String> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('payment',payment_id,'refund',refund_id,'currency',currency,
-              'amount',amount::text,'opened',opened_at,'status',status,'closed',resolved_at)::text
+type Detail = (String, String, String, String, i64, String, Option<i64>);
+
+async fn detail(w: &Store, account: &str, payment: &str, id: &str) -> Option<Detail> {
+    sqlx::query_as(
+        "SELECT payment_id,refund_id,currency,amount::text,opened_at,status,resolved_at
          FROM b08_customer_refund WHERE account=$1 AND payment_id=$2 AND refund_id=$3",
     )
     .bind(account)
@@ -59,30 +59,28 @@ async fn detail(w: &Store, account: &str, payment: &str, id: &str) -> Option<Val
     .bind(id)
     .fetch_optional(&w.pool)
     .await
-    .unwrap();
-    row.map(|raw| serde_json::from_str(&raw).unwrap())
+    .unwrap()
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TestReceipt {
-    id: String,
-    merchant: String,
-    live: bool,
-    payment: String,
-    owner: String,
-    order: String,
-    credit: String,
-    currency: String,
-    cents: u64,
-    refund: String,
-    status: String,
-}
+const ENVELOPE: &str = concat!(
+    "id=evt_verified&merchant=demo-us&live=false&payment=pay_123&owner=alice&order=signed",
+    "&credit=stripe-cs_test_123&currency=usd&cents=6000&refund=re_original&status=succeeded",
+);
 
-fn envelope() -> Value {
-    json!({"id":"evt_verified","merchant":"demo-us","live":false,"payment":"pay_123",
-        "owner":"alice","order":SIGNED,"credit":"stripe-cs_test_123","currency":"usd","cents":6000,
-        "refund":"re_original","status":"succeeded"})
+fn fields(body: &[u8]) -> Option<BTreeMap<&str, &str>> {
+    let mut result = BTreeMap::new();
+    for field in std::str::from_utf8(body).ok()?.split('&') {
+        let (key, value) = field.split_once('=')?;
+        if value.is_empty()
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || result.insert(key, value).is_some()
+        {
+            return None;
+        }
+    }
+    (result.len() == 11).then_some(result)
 }
 
 fn tag(ts: u64, body: &[u8]) -> Mac256 {
@@ -106,27 +104,29 @@ fn verified(o: &RefundOrder, body: &[u8], header: &str) -> Option<RefundNotice> 
         return None;
     }
     tag(ts, body).verify_slice(&hex::decode(sig).ok()?).ok()?;
-    let v: TestReceipt = serde_json::from_slice(body).ok()?;
-    if v.live
-        || v.merchant != "demo-us"
-        || v.payment != o.payment
-        || v.owner != o.account.0
-        || v.order != o.id
-        || v.credit != o.credit.0
-        || v.currency != "usd"
+    let v = fields(body)?;
+    let cents = v.get("cents")?.parse::<u64>().ok()?;
+    if *v.get("live")? != "false"
+        || *v.get("merchant")? != "demo-us"
+        || *v.get("payment")? != o.payment
+        || *v.get("owner")? != o.account.0
+        || *v.get("order")? != o.id
+        || *v.get("credit")? != o.credit.0
+        || *v.get("currency")? != "usd"
+        || *v.get("cents")? != cents.to_string()
         || o.amount.currency != kernel::model::Currency::Usd
-        || v.cents.checked_mul(10_000_000)? != o.amount.minor_units
+        || cents.checked_mul(10_000_000)? != o.amount.minor_units
     {
         return None;
     }
-    let status = match v.status.as_str() {
+    let status = match *v.get("status")? {
         "succeeded" => RefundStatus::Succeeded,
         "failed" => RefundStatus::Failed,
         _ => return None,
     };
     Some(RefundNotice {
-        event_id: v.id,
-        provider_ref: v.refund,
+        event_id: (*v.get("id")?).to_owned(),
+        provider_ref: (*v.get("refund")?).to_owned(),
         status,
     })
 }
@@ -136,9 +136,9 @@ async fn apply(w: &Store, o: &RefundOrder, body: &[u8], header: &str) -> Option<
     w.finish_refund(o, &n).await.ok()
 }
 
-async fn signed(w: &Store, o: &RefundOrder, v: &Value) -> Option<RefundStatus> {
-    let body = serde_json::to_vec(v).unwrap();
-    apply(w, o, &body, &signature(NOW, &body)).await
+async fn signed(w: &Store, o: &RefundOrder, v: &str) -> Option<RefundStatus> {
+    let body = v.as_bytes();
+    apply(w, o, body, &signature(NOW, body)).await
 }
 
 #[test]
@@ -149,13 +149,13 @@ fn stale_writer_cannot_post_or_append_an_event() {
         assert!(other.reserve_refund(&o).await.is_err());
         funds(&w, 100, 0, 0).await;
         assert_eq!(w.reserve_refund(&o).await.unwrap(), RefundStatus::Pending);
-        assert!(signed(&other, &o, &envelope()).await.is_none());
+        assert!(signed(&other, &o, ENVELOPE).await.is_none());
         funds(&w, 40, 60, 2).await;
         sqlx::query("UPDATE relay_instance_lease SET expires_at=clock_timestamp()")
             .execute(&w.pool)
             .await
             .unwrap();
-        assert!(signed(&w, &o, &envelope()).await.is_none());
+        assert!(signed(&w, &o, ENVELOPE).await.is_none());
         assert!(w.reserve_refund(&order("late", 2)).await.is_err());
         funds(&w, 40, 60, 2).await;
         sqlx::query(
@@ -165,11 +165,10 @@ fn stale_writer_cannot_post_or_append_an_event() {
         .await
         .unwrap();
         assert_eq!(
-            signed(&w, &o, &envelope()).await,
+            signed(&w, &o, ENVELOPE).await,
             Some(RefundStatus::Succeeded)
         );
-        let mut again = envelope();
-        again["id"] = json!("evt_second");
+        let again = ENVELOPE.replace("evt_verified", "evt_second");
         assert!(signed(&other, &o, &again).await.is_none());
         assert_eq!(event_count(&w).await, 1);
         assert_eq!(signed(&w, &o, &again).await, Some(RefundStatus::Succeeded));
@@ -200,8 +199,8 @@ fn lost_between_admission_and_commit_rolls_back_all_legs() {
         .unwrap();
         let o = order(SIGNED, 60);
         w.reserve_refund(&o).await.unwrap();
-        let body = serde_json::to_vec(&envelope()).unwrap();
-        let n = verified(&o, &body, &signature(NOW, &body)).unwrap();
+        let body = ENVELOPE.as_bytes();
+        let n = verified(&o, body, &signature(NOW, body)).unwrap();
         let err = w.finish_refund(&o, &n).await.unwrap_err();
         let super::RefundError::Storage(sqlx::Error::Database(e)) = err else {
             panic!("missing commit guard")
@@ -210,7 +209,7 @@ fn lost_between_admission_and_commit_rolls_back_all_legs() {
         assert_eq!(event_count(&w).await, 0);
         funds(&w, 40, 60, 2).await;
         assert_eq!(
-            detail(&w, "alice", "pay_123", SIGNED).await.unwrap()["status"],
+            detail(&w, "alice", "pay_123", SIGNED).await.unwrap().5,
             "pending"
         );
     });
@@ -221,54 +220,52 @@ fn authenticate_exact_bytes_terms_freshness_and_provider_scope() {
     run(async {
         let (_, w) = writer().await;
         let o = order(SIGNED, 60);
-        let body = concat!(
-            r#"{"id":"evt_verified","merchant":"demo-us","live":false,"payment":"pay_123","#,
-            r#""owner":"alice","order":"signed","credit":"stripe-cs_test_123","currency":"usd","#,
-            r#""cents":6000,"refund":"re_original","status":"succeeded"}"#,
-        )
-        .as_bytes()
-        .to_vec();
-        let mut altered = body.clone();
-        altered.push(b' ');
+        let body = ENVELOPE.as_bytes();
+        let modified = ENVELOPE.replace("evt_verified", "evt_second");
+        let altered = modified.as_bytes();
+        assert!(verified(&o, altered, &signature(NOW, altered)).is_some());
         let header =
-            format!("t={NOW},v1=89c726c5fa31bda84e259c974611ff05481e46495387941542c691f5bbda43ed");
-        assert!(verified(&o, &body, &header).is_some());
+            format!("t={NOW},v1=861588f84d5e562382afda7dda80cdf79d9ee17e2b3b5c72ae04321b05ab2606");
+        assert!(verified(&o, body, &header).is_some());
         w.reserve_refund(&o).await.unwrap();
-        assert!(apply(&w, &o, &altered, &header).await.is_none());
+        assert!(apply(&w, &o, altered, &header).await.is_none());
         for h in [
-            signature(NOW - 301, &body),
-            signature(NOW + 301, &body),
+            signature(NOW - 301, body),
+            signature(NOW + 301, body),
             format!("{header},t={NOW}"),
             format!("{header},v1=00"),
             "t=0,v1=zz".into(),
         ] {
-            assert!(apply(&w, &o, &body, &h).await.is_none());
+            assert!(apply(&w, &o, body, &h).await.is_none());
         }
         for (field, value) in [
-            ("merchant", json!("other")),
-            ("live", json!(true)),
-            ("payment", json!("pay_wrong")),
-            ("owner", json!("bob")),
-            ("order", json!("another")),
-            ("credit", json!("other")),
-            ("currency", json!("cny")),
-            ("cents", json!(6001)),
-            ("cents", json!(u64::MAX)),
-            ("status", json!("pending")),
-            ("unexpected", json!("private")),
+            ("merchant=demo-us", "merchant=other"),
+            ("live=false", "live=true"),
+            ("payment=pay_123", "payment=pay_wrong"),
+            ("owner=alice", "owner=bob"),
+            ("order=signed", "order=another"),
+            ("credit=stripe-cs_test_123", "credit=other"),
+            ("currency=usd", "currency=cny"),
+            ("cents=6000", "cents=6001"),
+            ("cents=6000", "cents=06000"),
+            ("cents=6000", "cents=18446744073709551615"),
+            ("status=succeeded", "status=pending"),
+            ("status=succeeded", "status=succeeded&unexpected=private"),
+            ("owner=alice", "owner=bob&owner=alice"),
+            ("owner=alice", "unexpected=private"),
+            ("owner=alice", "owner="),
         ] {
-            let mut bad = envelope();
-            bad[field] = value;
+            let bad = ENVELOPE.replace(field, value);
+            assert_ne!(bad, ENVELOPE);
             assert!(signed(&w, &o, &bad).await.is_none(), "{field}");
         }
         assert_eq!(event_count(&w).await, 0);
         funds(&w, 40, 60, 2).await;
         assert_eq!(
-            apply(&w, &o, &body, &signature(NOW - 300, &body)).await,
+            apply(&w, &o, body, &signature(NOW - 300, body)).await,
             Some(RefundStatus::Succeeded)
         );
-        let mut conflict = envelope();
-        conflict["status"] = json!("failed");
+        let conflict = ENVELOPE.replace("succeeded", "failed");
         assert!(signed(&w, &o, &conflict).await.is_none());
         funds(&w, 40, 0, 4).await;
     });
@@ -280,8 +277,32 @@ fn signed_replay_and_customer_detail_are_scoped_and_idempotent() {
         let (_, w) = writer().await;
         let o = order(SIGNED, 60);
         w.reserve_refund(&o).await.unwrap();
-        let mut expected = json!({"payment":"pay_123","refund":SIGNED,"amount":"60000000000",
-            "currency":"usd","status":"pending","opened":10,"closed":null});
+        let mut expected: Detail = (
+            "pay_123".into(),
+            SIGNED.into(),
+            "usd".into(),
+            "60000000000".into(),
+            10,
+            "pending".into(),
+            None,
+        );
+        let columns:Vec<String>=sqlx::query_scalar(
+            "SELECT column_name::text FROM information_schema.columns WHERE table_schema=current_schema()
+                AND table_name='b08_customer_refund' ORDER BY ordinal_position"
+        ).fetch_all(&w.pool).await.unwrap();
+        assert_eq!(
+            columns,
+            [
+                "account",
+                "payment_id",
+                "refund_id",
+                "currency",
+                "amount",
+                "opened_at",
+                "status",
+                "resolved_at"
+            ]
+        );
         assert_eq!(
             detail(&w, "alice", "pay_123", SIGNED).await,
             Some(expected.clone())
@@ -290,14 +311,14 @@ fn signed_replay_and_customer_detail_are_scoped_and_idempotent() {
         for _ in 0..12 {
             let (worker, order) = (w.clone(), o.clone());
             tasks.push(tokio::spawn(async move {
-                signed(&worker, &order, &envelope()).await
+                signed(&worker, &order, ENVELOPE).await
             }));
         }
         for t in tasks {
             assert_eq!(t.await.unwrap(), Some(RefundStatus::Succeeded));
         }
-        expected["status"] = json!("succeeded");
-        expected["closed"] = json!(10);
+        expected.5 = "succeeded".into();
+        expected.6 = Some(10);
         assert_eq!(detail(&w, "alice", "pay_123", SIGNED).await, Some(expected));
         for (owner, payment, id) in [
             ("bob", "pay_123", SIGNED),
