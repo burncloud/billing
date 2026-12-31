@@ -1275,6 +1275,144 @@ mod tests {
         }
     }
 
+    fn verify_currencies(store: &PgContract) {
+        let funds = [Currency::Usd, Currency::Cny].map(|c| store.funds(c).unwrap());
+        billing_domain::check_ledger(&store.entries(), &funds, &store.account_funds()).unwrap();
+    }
+
+    #[test]
+    fn b03_insufficient_usd_never_uses_another_currency_or_account() {
+        let drive = TokioDrive::start();
+        let store = drive_open(&database_url(), drive.runtime.handle());
+        let alice = account_id("alice");
+        let bob = account_id("bob");
+        let request = request_id("b03");
+        let key = key_id("alice-key");
+        store.deposit(&alice, usd(40)).unwrap();
+        for (other, funds) in [(&alice, Money::new(Currency::Cny, 600)), (&bob, usd(900))] {
+            store.deposit(other, funds).unwrap();
+            let before = (store.account_funds(), store.entries());
+            assert!(matches!(
+                store.call(store.wallet.hold(&alice, &request, &key, None, usd(41))),
+                Err(WalletError::Rejected(BillingRejection::InsufficientBalance))
+            ));
+            assert_eq!(before, (store.account_funds(), store.entries()));
+            assert!(matches!(
+                store.call(store.wallet.held(&alice, &request)),
+                Err(WalletError::Rejected(BillingRejection::HoldNotFound))
+            ));
+            verify_currencies(&store);
+        }
+        let hold = store
+            .call(store.wallet.hold(&alice, &request, &key, None, usd(40)))
+            .unwrap();
+        let before = (store.account_funds(), store.entries());
+        assert!(matches!(
+            store.call(store.wallet.release(&bob, &request, &hold)),
+            Err(WalletError::Rejected(BillingRejection::HoldNotFound))
+        ));
+        assert!(matches!(
+            store.call(store.wallet.settle(
+                &alice,
+                &request,
+                &hold,
+                Money::new(Currency::Cny, 40),
+                &sample_basis()
+            )),
+            Err(WalletError::Rejected(BillingRejection::CurrencyMismatch))
+        ));
+        assert_eq!(before, (store.account_funds(), store.entries()));
+        store
+            .call(store.wallet.release(&alice, &request, &hold))
+            .unwrap();
+        verify_currencies(&store);
+    }
+
+    #[test]
+    fn c06_distinct_keys_compete_for_one_balance_and_b07_replay_keeps_one_charge() {
+        let drive = TokioDrive::start();
+        let store = drive_open(&database_url(), drive.runtime.handle());
+        let alice = account_id("alice");
+        let credit = credit_id("payment");
+        assert_eq!(
+            store.open_account(&alice, Currency::Usd),
+            Ok(Opened::Created)
+        );
+        assert_eq!(
+            store.credit(&alice, &credit, usd(100)),
+            Ok(Credited::Applied)
+        );
+        assert_eq!(
+            store.credit(&alice, &credit, usd(100)),
+            Ok(Credited::AlreadyApplied)
+        );
+        let barrier = std::sync::Barrier::new(2);
+        let reserve = |name| {
+            let request = request_id(name);
+            let key = key_id(name);
+            barrier.wait();
+            let result = store.call(store.wallet.hold(&alice, &request, &key, None, usd(60)));
+            (request, result)
+        };
+        let mut results = std::thread::scope(|scope| {
+            let left = scope.spawn(|| reserve("one"));
+            [reserve("two"), left.join().unwrap()]
+        });
+        results.sort_by_key(|(_, result)| result.is_err());
+        let [(request, hold), (loser, rejected)] = results;
+        let hold = hold.unwrap();
+        assert!(matches!(
+            rejected,
+            Err(WalletError::Rejected(BillingRejection::InsufficientBalance))
+        ));
+        assert!(matches!(
+            store.call(store.wallet.held(&alice, &loser)),
+            Err(WalletError::Rejected(BillingRejection::HoldNotFound))
+        ));
+        let balances = || {
+            let row = store
+                .call(store.wallet.account_balances(&alice, Currency::Usd))
+                .unwrap();
+            (row.available.minor_units, row.held)
+        };
+        assert_eq!(balances(), (40, usd(60)));
+        books(&store).unwrap();
+        let settle = || {
+            store.call(
+                store
+                    .wallet
+                    .settle(&alice, &request, &hold, usd(55), &sample_basis()),
+            )
+        };
+        settle().unwrap();
+        let statement = store
+            .call(store.wallet.ledger_page(
+                &alice,
+                Currency::Usd,
+                millis(0),
+                millis(1),
+                None,
+                crate::PageSize::new(5).unwrap(),
+            ))
+            .unwrap();
+        let charges: Vec<_> = statement
+            .lines
+            .iter()
+            .filter(|entry| entry.reference == billing::model::EntryRef::Request(request.clone()))
+            .map(|line| line.amount)
+            .collect();
+        assert_eq!(charges, [usd(55)]);
+        let entries = store.entries();
+        assert_eq!(store.funds(Currency::Usd).unwrap().revenue, 55);
+        assert_eq!(balances(), (45, usd(0)));
+        assert!(matches!(
+            settle(),
+            Err(WalletError::Rejected(BillingRejection::AlreadySettled))
+        ));
+        assert_eq!(store.entries(), entries);
+        books(&store).unwrap();
+    }
+
     #[test]
     fn postgres_wallet_matches_the_contract() {
         let url = database_url();
